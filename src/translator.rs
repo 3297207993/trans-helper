@@ -5,6 +5,8 @@ use std::fmt;
 use async_trait::async_trait;
 use reqwest::StatusCode;
 
+use crate::lang::Lang;
+
 /// 翻译失败的统一错误类型。
 #[derive(Debug)]
 pub enum TranslateError {
@@ -14,6 +16,8 @@ pub enum TranslateError {
     HttpStatus { status: StatusCode, body: String },
     /// 响应不是预期的 JSON 结构，或没有拿到译文。
     InvalidResponse { reason: String, body: String },
+    /// 引擎不支持请求的语言；在发起网络请求之前就会返回。
+    UnsupportedLanguage { engine: &'static str, lang: Lang },
 }
 
 impl TranslateError {
@@ -43,6 +47,9 @@ impl fmt::Display for TranslateError {
             }
             Self::InvalidResponse { reason, body } => {
                 write!(f, "响应解析失败（{reason}）: {}", truncate(body, 200))
+            }
+            Self::UnsupportedLanguage { engine, lang } => {
+                write!(f, "{engine} 不支持语言 {lang}")
             }
         }
     }
@@ -74,24 +81,53 @@ fn truncate(s: &str, max_chars: usize) -> String {
 
 /// 翻译引擎的统一接口。
 ///
+/// 调用方只使用统一的 [`Lang`] 表示语言；平台自己的语言代码（百度 `jp`/`kor`、
+/// DeepL `ZH`、Bing `zh-Hans` 等）和自动检测写法由各实现内部换算。
+///
 /// 当前实现：
 /// - [`GoogleClients5`](crate::GoogleClients5)：Google clients5 端点（推荐）
 /// - [`GoogleGtx`](crate::GoogleGtx)：Google gtx 端点
-///
-/// 语言代码采用 BCP-47 风格（如 `"en"`、`"zh-CN"`、`"ja"`），`"auto"` 表示自动检测源语言。
-/// 各引擎的实现负责在内部换算成自己需要的代码。
 #[async_trait]
 pub trait Translator: Send + Sync {
     /// 引擎标识，如 `"google-clients5"`，用于日志与错误提示。
     fn name(&self) -> &'static str;
 
+    /// 该引擎支持的语言列表，可用于能力查询、切换引擎或回退。
+    fn supported_languages(&self) -> &'static [Lang];
+
     /// 将 `text` 从 `source` 翻译为 `target`。
     ///
-    /// `text` 为空字符串时直接返回空字符串，不发起网络请求。
+    /// - `source` 为 `None` 表示自动检测源语言，由引擎换算成各自的自动检测写法
+    /// - `target` 必填，直接传 [`Lang`] 枚举值
+    /// - 引擎不支持的语言返回 [`TranslateError::UnsupportedLanguage`]，不会发起请求
+    /// - `text` 为空字符串时直接返回空字符串，不发起网络请求
     async fn translate(
         &self,
         text: &str,
-        source: &str,
-        target: &str,
+        source: Option<Lang>,
+        target: Lang,
     ) -> Result<String, TranslateError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unsupported_language_error_message() {
+        let err = TranslateError::UnsupportedLanguage {
+            engine: "demo-engine",
+            lang: Lang::Ja,
+        };
+        assert_eq!(err.to_string(), "demo-engine 不支持语言 ja");
+    }
+
+    #[test]
+    fn truncate_counts_chars_not_bytes() {
+        let long = "你好世界".repeat(100);
+        let out = truncate(&long, 5);
+        assert_eq!(out.chars().count(), 6); // 5 个字符 + 省略号
+        assert!(out.ends_with('…'));
+        assert_eq!(truncate("短", 5), "短");
+    }
 }

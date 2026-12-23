@@ -3,7 +3,7 @@
 //! 需要外网与本地代理（`HTTP_PROXY` / `HTTPS_PROXY`），运行：
 //! `cargo test --test translator -- --nocapture`
 
-use trans_helper::{GoogleClients5, GoogleGtx, Translator};
+use trans_helper::{GoogleClients5, GoogleGtx, Lang, Translator};
 
 #[tokio::test]
 async fn google_clients5_translates_via_trait() {
@@ -11,13 +11,13 @@ async fn google_clients5_translates_via_trait() {
     assert_eq!(engine.name(), "google-clients5");
 
     let zh = engine
-        .translate("hello world", "en", "zh-CN")
+        .translate("hello world", Some(Lang::En), Lang::ZhCn)
         .await
         .expect("英译中失败");
     assert!(zh.contains("你好"), "英译中结果不符合预期: {zh:?}");
 
     let en = engine
-        .translate("你好世界", "zh-CN", "en")
+        .translate("你好世界", Some(Lang::ZhCn), Lang::En)
         .await
         .expect("中译英失败");
     assert!(
@@ -26,13 +26,32 @@ async fn google_clients5_translates_via_trait() {
     );
 }
 
+/// 简繁中文必须在实现内部映射为不同的 Google 代码，而不是都落到同一个 `zh`。
+#[tokio::test]
+async fn chinese_variants_map_to_distinct_codes() {
+    let engine = GoogleClients5::default();
+
+    let cn = engine
+        .translate("computer", Some(Lang::En), Lang::ZhCn)
+        .await
+        .expect("英译简失败");
+    let tw = engine
+        .translate("computer", Some(Lang::En), Lang::ZhTw)
+        .await
+        .expect("英译繁失败");
+
+    println!("zh-CN => {cn} / zh-TW => {tw}");
+    assert!(cn.contains("电脑"), "简体译文不符合预期: {cn:?}");
+    assert!(tw.contains("電腦"), "繁体译文不符合预期: {tw:?}");
+}
+
 #[tokio::test]
 async fn google_gtx_translates_via_trait() {
     let engine = GoogleGtx::default();
     assert_eq!(engine.name(), "google-gtx");
 
     let zh = engine
-        .translate("hello world", "en", "zh-CN")
+        .translate("hello world", Some(Lang::En), Lang::ZhCn)
         .await
         .expect("英译中失败");
     assert!(zh.contains("你好"), "英译中结果不符合预期: {zh:?}");
@@ -42,7 +61,7 @@ async fn google_gtx_translates_via_trait() {
 async fn google_gtx_joins_multiple_segments() {
     let engine = GoogleGtx::default();
     let zh = engine
-        .translate("Hello world. How are you?", "en", "zh-CN")
+        .translate("Hello world. How are you?", Some(Lang::En), Lang::ZhCn)
         .await
         .expect("请求失败");
 
@@ -56,7 +75,7 @@ async fn google_engines_support_auto_source_detection() {
     let engines: [&dyn Translator; 2] = [&GoogleClients5::default(), &GoogleGtx::default()];
     for engine in engines {
         let zh = engine
-            .translate("hello world", "auto", "zh-CN")
+            .translate("hello world", None, Lang::ZhCn)
             .await
             .unwrap_or_else(|e| panic!("{} 自动检测源语言失败: {e}", engine.name()));
         assert!(
@@ -64,6 +83,16 @@ async fn google_engines_support_auto_source_detection() {
             "{} 自动检测源语言结果不符合预期: {zh:?}",
             engine.name()
         );
+    }
+}
+
+#[test]
+fn google_engines_report_supported_languages() {
+    let engines: [&dyn Translator; 2] = [&GoogleClients5::default(), &GoogleGtx::default()];
+    for engine in engines {
+        assert_eq!(engine.supported_languages(), Lang::ALL, "{}", engine.name());
+        assert!(engine.supported_languages().contains(&Lang::ZhCn));
+        assert!(engine.supported_languages().contains(&Lang::ZhTw));
     }
 }
 
@@ -76,7 +105,7 @@ async fn engines_can_be_used_as_dyn_translator() {
 
     for engine in engines {
         let out = engine
-            .translate("good morning", "en", "zh-CN")
+            .translate("good morning", Some(Lang::En), Lang::ZhCn)
             .await
             .unwrap_or_else(|e| panic!("{} 调用失败: {e}", engine.name()));
         println!("{} => {out}", engine.name());
@@ -98,7 +127,7 @@ async fn empty_text_short_circuits_without_request() {
     ];
     for engine in engines {
         let out = engine
-            .translate("", "en", "zh-CN")
+            .translate("", Some(Lang::En), Lang::ZhCn)
             .await
             .unwrap_or_else(|e| panic!("{} 对空文本不应发起请求: {e}", engine.name()));
         assert_eq!(out, "", "{} 对空文本应返回空字符串", engine.name());

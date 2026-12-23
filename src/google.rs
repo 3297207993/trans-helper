@@ -5,6 +5,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use serde_json::Value;
 
+use crate::lang::Lang;
 use crate::translator::{TranslateError, Translator};
 
 const CLIENTS5_ENDPOINT: &str = "https://clients5.google.com/translate_a/t";
@@ -24,7 +25,7 @@ fn default_client() -> reqwest::Client {
         .expect("构建默认 HTTP 客户端失败")
 }
 
-/// 发送请求并返回 JSON 响应体；非 2xx 状态码转为 [`TranslateError::HttpStatus`]。
+/// 发送请求并读取 JSON 响应体；非 2xx 状态码转为 [`TranslateError::HttpStatus`]。
 async fn read_json_body(resp: reqwest::Response) -> Result<Value, TranslateError> {
     let status = resp.status();
     let body = resp.text().await?;
@@ -35,18 +36,64 @@ async fn read_json_body(resp: reqwest::Response) -> Result<Value, TranslateError
         .map_err(|e| TranslateError::invalid_response(format!("响应不是合法 JSON: {e}"), body))
 }
 
+/// 把统一的 [`Lang`] 换算为 Google 端点使用的语言代码；不支持时返回 `None`。
+///
+/// 这是引擎内部的适配层：上层只使用 [`Lang`]，Google 的代码写法不出现在 trait 接口上。
+/// `match` 不加通配分支，以后新增 [`Lang`] 变体时编译器会提醒在这里补映射或显式返回 `None`。
+fn api_code(lang: Lang) -> Option<&'static str> {
+    Some(match lang {
+        Lang::ZhCn => "zh-CN",
+        Lang::ZhTw => "zh-TW",
+        Lang::En => "en",
+        Lang::Ja => "ja",
+        Lang::Ko => "ko",
+        Lang::Fr => "fr",
+        Lang::De => "de",
+        Lang::Es => "es",
+        Lang::Ru => "ru",
+        Lang::Pt => "pt",
+        Lang::It => "it",
+        Lang::Ar => "ar",
+        Lang::Th => "th",
+        Lang::Vi => "vi",
+        Lang::Id => "id",
+        Lang::Nl => "nl",
+        Lang::Pl => "pl",
+        Lang::Tr => "tr",
+    })
+}
+
+/// 源语言代码：`None` 映射为 Google 的自动检测写法 `auto`。
+fn source_code(engine: &'static str, source: Option<Lang>) -> Result<&'static str, TranslateError> {
+    match source {
+        None => Ok("auto"),
+        Some(lang) => api_code(lang).ok_or(TranslateError::UnsupportedLanguage { engine, lang }),
+    }
+}
+
+/// 目标语言代码；不支持时返回 [`TranslateError::UnsupportedLanguage`]。
+fn target_code(engine: &'static str, target: Lang) -> Result<&'static str, TranslateError> {
+    api_code(target).ok_or(TranslateError::UnsupportedLanguage {
+        engine,
+        lang: target,
+    })
+}
+
 /// Google clients5 端点（`clients5.google.com/translate_a/t`，`client=dict-chrome-ex`）。
 ///
 /// 免登录、零凭证。响应为 JSON 数组：指定源语言时形如 `["你好世界"]`，
-/// `sl=auto` 时形如 `[["你好世界", "en"]]`（带上检测到的源语言），两种结构均已兼容。
+/// 自动检测源语言时形如 `[["你好世界", "en"]]`（带上检测到的源语言），两种结构均已兼容。
 ///
 /// ```no_run
 /// # async fn demo() -> Result<(), trans_helper::TranslateError> {
-/// use trans_helper::{GoogleClients5, Translator};
+/// use trans_helper::{GoogleClients5, Lang, Translator};
 ///
 /// let engine = GoogleClients5::default();
-/// let zh = engine.translate("hello world", "en", "zh-CN").await?;
+/// let zh = engine.translate("hello world", Some(Lang::En), Lang::ZhCn).await?;
 /// assert!(zh.contains("你好"));
+///
+/// let auto = engine.translate("你好世界", None, Lang::En).await?; // None = 自动检测源语言
+/// assert!(!auto.is_empty());
 /// # Ok(())
 /// # }
 /// ```
@@ -74,12 +121,20 @@ impl Translator for GoogleClients5 {
         "google-clients5"
     }
 
+    fn supported_languages(&self) -> &'static [Lang] {
+        Lang::ALL
+    }
+
     async fn translate(
         &self,
         text: &str,
-        source: &str,
-        target: &str,
+        source: Option<Lang>,
+        target: Lang,
     ) -> Result<String, TranslateError> {
+        // 先做语言映射与校验，不支持的语言不发起网络请求
+        let sl = source_code(self.name(), source)?;
+        let tl = target_code(self.name(), target)?;
+
         if text.is_empty() {
             return Ok(String::new());
         }
@@ -89,17 +144,17 @@ impl Translator for GoogleClients5 {
             .get(CLIENTS5_ENDPOINT)
             .query(&[
                 ("client", "dict-chrome-ex"),
-                ("sl", source),
-                ("tl", target),
+                ("sl", sl),
+                ("tl", tl),
                 ("q", text),
             ])
             .send()
             .await?;
         let body = read_json_body(resp).await?;
 
-        // 响应结构随 sl 变化：
+        // 响应结构随源语言模式变化：
         // - 指定源语言：["你好世界"]
-        // - sl=auto：  [["你好世界", "en"]]（第一项为译文，第二项为检测到的源语言）
+        // - 自动检测：  [["你好世界", "en"]]（第一项为译文，第二项为检测到的源语言）
         // 多句时可能有多项，全部拼接。
         let parts = body.as_array().ok_or_else(|| {
             TranslateError::invalid_response("clients5 应返回 JSON 数组", body.to_string())
@@ -140,10 +195,10 @@ impl Translator for GoogleClients5 {
 ///
 /// ```no_run
 /// # async fn demo() -> Result<(), trans_helper::TranslateError> {
-/// use trans_helper::{GoogleGtx, Translator};
+/// use trans_helper::{GoogleGtx, Lang, Translator};
 ///
 /// let engine = GoogleGtx::default();
-/// let zh = engine.translate("hello world", "en", "zh-CN").await?;
+/// let zh = engine.translate("hello world", Some(Lang::En), Lang::ZhCn).await?;
 /// assert!(zh.contains("你好"));
 /// # Ok(())
 /// # }
@@ -172,12 +227,20 @@ impl Translator for GoogleGtx {
         "google-gtx"
     }
 
+    fn supported_languages(&self) -> &'static [Lang] {
+        Lang::ALL
+    }
+
     async fn translate(
         &self,
         text: &str,
-        source: &str,
-        target: &str,
+        source: Option<Lang>,
+        target: Lang,
     ) -> Result<String, TranslateError> {
+        // 先做语言映射与校验，不支持的语言不发起网络请求
+        let sl = source_code(self.name(), source)?;
+        let tl = target_code(self.name(), target)?;
+
         if text.is_empty() {
             return Ok(String::new());
         }
@@ -187,8 +250,8 @@ impl Translator for GoogleGtx {
             .get(GTX_ENDPOINT)
             .query(&[
                 ("client", "gtx"),
-                ("sl", source),
-                ("tl", target),
+                ("sl", sl),
+                ("tl", tl),
                 ("dt", "t"),
                 ("q", text),
             ])
