@@ -896,7 +896,7 @@ pub fn paint_placeholder(painter: &Painter, body: Rect, kind: Placeholder, p: &P
             "输入原文后，点击「翻译」或按 Ctrl + Enter",
             p.accent_soft,
         ),
-        Placeholder::Busy => ("正在翻译…", "正在等待 Google 翻译返回结果", p.accent_soft),
+        Placeholder::Busy => ("正在翻译…", "正在等待返回结果", p.accent_soft),
         Placeholder::Failed => (
             "这次没有翻译成功",
             "请检查网络或稍后再试，错误详情见下方",
