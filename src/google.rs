@@ -39,11 +39,13 @@ async fn read_json_body(resp: reqwest::Response) -> Result<Value, TranslateError
 /// 把统一的 [`Lang`] 换算为 Google 端点使用的语言代码；不支持时返回 `None`。
 ///
 /// 这是引擎内部的适配层：上层只使用 [`Lang`]，Google 的代码写法不出现在 trait 接口上。
+/// 中文的 [`Lang::ZhHans`] / [`Lang::ZhHant`]（文字子标签）在这里映射为 Google 的地区写法
+/// `zh-CN` / `zh-TW`（clients5 也接受 `zh-Hans` / `zh-Hant`，统一用两个端点都验证过的代码）。
 /// `match` 不加通配分支，以后新增 [`Lang`] 变体时编译器会提醒在这里补映射或显式返回 `None`。
 fn api_code(lang: Lang) -> Option<&'static str> {
     Some(match lang {
-        Lang::ZhCn => "zh-CN",
-        Lang::ZhTw => "zh-TW",
+        Lang::ZhHans => "zh-CN",
+        Lang::ZhHant => "zh-TW",
         Lang::En => "en",
         Lang::Ja => "ja",
         Lang::Ko => "ko",
@@ -89,7 +91,7 @@ fn target_code(engine: &'static str, target: Lang) -> Result<&'static str, Trans
 /// use trans_helper::{GoogleClients5, Lang, Translator};
 ///
 /// let engine = GoogleClients5::default();
-/// let zh = engine.translate("hello world", Some(Lang::En), Lang::ZhCn).await?;
+/// let zh = engine.translate("hello world", Some(Lang::En), Lang::ZhHans).await?;
 /// assert!(zh.contains("你好"));
 ///
 /// let auto = engine.translate("你好世界", None, Lang::En).await?; // None = 自动检测源语言
@@ -198,7 +200,7 @@ impl Translator for GoogleClients5 {
 /// use trans_helper::{GoogleGtx, Lang, Translator};
 ///
 /// let engine = GoogleGtx::default();
-/// let zh = engine.translate("hello world", Some(Lang::En), Lang::ZhCn).await?;
+/// let zh = engine.translate("hello world", Some(Lang::En), Lang::ZhHans).await?;
 /// assert!(zh.contains("你好"));
 /// # Ok(())
 /// # }
