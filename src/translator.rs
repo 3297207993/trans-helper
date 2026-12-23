@@ -1,6 +1,8 @@
 //! 翻译引擎的统一接口。
 
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use reqwest::StatusCode;
@@ -79,6 +81,49 @@ fn truncate(s: &str, max_chars: usize) -> String {
     out
 }
 
+/// 读取响应体；非 2xx 状态码转为 [`TranslateError::HttpStatus`]。
+pub(crate) async fn read_ok_body(resp: reqwest::Response) -> Result<String, TranslateError> {
+    let status = resp.status();
+    let body = resp.text().await?;
+    if !status.is_success() {
+        return Err(TranslateError::HttpStatus { status, body });
+    }
+    Ok(body)
+}
+
+static UUID_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// 生成 UUID v4 形式的匿名标识字符串。
+///
+/// 部分端点（有道、DeepL）要求在参数里带上匿名会话 / 设备 UUID。
+/// 这里不引入随机数依赖，只混合当前时间、进程号与自增序号，足以区分不同进程与不同次调用。
+pub(crate) fn new_uuid() -> String {
+    use std::fmt::Write as _;
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or_default();
+    let seq = UUID_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = u64::from(std::process::id());
+    let hi = nanos.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ seq.rotate_left(32);
+    let lo = (nanos ^ (pid << 32)).rotate_left(13) ^ seq.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    let mut bytes = [0u8; 16];
+    bytes[..8].copy_from_slice(&hi.to_le_bytes());
+    bytes[8..].copy_from_slice(&lo.to_le_bytes());
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+
+    let mut out = String::with_capacity(36);
+    for (i, byte) in bytes.iter().enumerate() {
+        if matches!(i, 4 | 6 | 8 | 10) {
+            out.push('-');
+        }
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
 /// 翻译引擎的统一接口。
 ///
 /// 调用方只使用统一的 [`Lang`] 表示语言；平台自己的语言代码（百度 `jp`/`kor`、
@@ -87,6 +132,9 @@ fn truncate(s: &str, max_chars: usize) -> String {
 /// 当前实现：
 /// - [`GoogleClients5`](crate::GoogleClients5)：Google clients5 端点（推荐）
 /// - [`GoogleGtx`](crate::GoogleGtx)：Google gtx 端点
+/// - [`YoudaoWeb`](crate::YoudaoWeb)：有道网页版 `webtranslate` 端点
+/// - [`BingTranslator`](crate::BingTranslator)：Bing 网页版 `ttranslatev3` 端点
+/// - [`DeepLOneshot`](crate::DeepLOneshot)：DeepL `oneshot-free` 端点
 #[async_trait]
 pub trait Translator: Send + Sync {
     /// 引擎标识，如 `"google-clients5"`，用于日志与错误提示。

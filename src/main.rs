@@ -7,17 +7,72 @@ use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Align, FontId, Layout, Rect, Sense, pos2, vec2};
-use trans_helper::{GoogleClients5, Lang, Translator};
+use trans_helper::{BingTranslator, DeepLOneshot, GoogleClients5, Lang, Translator, YoudaoWeb};
 
 use crate::theme::Palette;
 use crate::widgets::{CardAction, ChipIcon, ChipVariant, Placeholder, Tone};
 
 const TITLE: &str = "trans-helper";
-const ENGINE_LABEL: &str = "Google 翻译";
 const INPUT_ID: &str = "trans_helper_input";
 const OUTPUT_ID: &str = "trans_helper_output";
 /// 复制成功后「已复制」提示的保留时长。
 const COPIED_FEEDBACK: Duration = Duration::from_millis(1700);
+
+/// 可切换的翻译引擎。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Engine {
+    Google,
+    Youdao,
+    Bing,
+    DeepL,
+}
+
+impl Engine {
+    const ALL: [Engine; 4] = [Engine::Google, Engine::Youdao, Engine::Bing, Engine::DeepL];
+
+    fn label(self) -> &'static str {
+        match self {
+            Engine::Google => "Google 翻译",
+            Engine::Youdao => "有道翻译",
+            Engine::Bing => "Bing 翻译",
+            Engine::DeepL => "DeepL 翻译",
+        }
+    }
+
+    fn tag(self) -> &'static str {
+        match self {
+            Engine::Google => "clients5",
+            Engine::Youdao => "webtranslate",
+            Engine::Bing => "ttranslatev3",
+            Engine::DeepL => "oneshot",
+        }
+    }
+
+    fn description(self) -> &'static str {
+        match self {
+            Engine::Google => "免登录，Google clients5 端点",
+            Engine::Youdao => "免登录，有道网页版 SSE 端点",
+            Engine::Bing => "免登录，Bing 网页版 ttranslatev3 端点",
+            Engine::DeepL => "免登录，DeepL oneshot 端点（非官方，可能限流）",
+        }
+    }
+
+    fn create(self) -> Arc<dyn Translator> {
+        match self {
+            Engine::Google => Arc::new(GoogleClients5::default()),
+            Engine::Youdao => Arc::new(YoudaoWeb::default()),
+            Engine::Bing => Arc::new(BingTranslator::default()),
+            Engine::DeepL => Arc::new(DeepLOneshot::default()),
+        }
+    }
+
+    fn index(self) -> usize {
+        Self::ALL
+            .iter()
+            .position(|&engine| engine == self)
+            .unwrap_or(0)
+    }
+}
 
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
@@ -39,6 +94,7 @@ enum Status {
 }
 
 struct App {
+    engine: Engine,
     translator: Arc<dyn Translator>,
     runtime: tokio::runtime::Runtime,
     input: String,
@@ -65,8 +121,10 @@ impl App {
         theme::install_style(&cc.egui_ctx);
         theme::apply_theme(&cc.egui_ctx, dark);
 
+        let engine = Engine::Google;
         Self {
-            translator: Arc::new(GoogleClients5::default()),
+            engine,
+            translator: engine.create(),
             runtime: tokio::runtime::Runtime::new().expect("创建 tokio 运行时失败"),
             input: String::new(),
             output: String::new(),
@@ -85,6 +143,29 @@ impl App {
 
     fn is_translating(&self) -> bool {
         matches!(self.status, Status::Translating)
+    }
+
+    /// 切换翻译引擎，并收拢新引擎不支持的语言选择。
+    fn set_engine(&mut self, engine: Engine) {
+        if engine == self.engine {
+            return;
+        }
+        self.engine = engine;
+        self.translator = engine.create();
+        let supported = self.translator.supported_languages();
+        if !supported.contains(&self.target) {
+            self.target = if supported.contains(&Lang::ZhHans) {
+                Lang::ZhHans
+            } else {
+                supported[0]
+            };
+        }
+        if let Some(source) = self.source
+            && !supported.contains(&source)
+        {
+            self.source = None;
+        }
+        self.invalidate_result();
     }
 
     /// 在后台发起一次翻译，结果通过通道送回界面线程。
@@ -208,11 +289,12 @@ impl App {
         let busy = self.is_translating();
 
         // 源语言
+        let supported = self.translator.supported_languages();
         let mut source_options: Vec<(Option<Lang>, &'static str, &'static str)> =
-            Vec::with_capacity(Lang::ALL.len() + 1);
+            Vec::with_capacity(supported.len() + 1);
         source_options.push((None, "自动检测", "auto"));
         source_options.extend(
-            Lang::ALL
+            supported
                 .iter()
                 .map(|&lang| (Some(lang), lang_label(lang), lang.code())),
         );
@@ -243,7 +325,7 @@ impl App {
         }
 
         // 目标语言
-        let target_options: Vec<(Lang, &'static str, &'static str)> = Lang::ALL
+        let target_options: Vec<(Lang, &'static str, &'static str)> = supported
             .iter()
             .map(|&lang| (lang, lang_label(lang), lang.code()))
             .collect();
@@ -517,11 +599,27 @@ impl eframe::App for App {
 
         // 顶部品牌栏
         let header_rect = Rect::from_min_size(pos2(left, top), vec2(content_w, 44.0));
-        if widgets::header(ui, header_rect, &p, ENGINE_LABEL) {
+        let engine_options: [(&str, &str, &str); 4] =
+            Engine::ALL.map(|engine| (engine.label(), engine.tag(), engine.description()));
+        let header_action = widgets::header(
+            ui,
+            header_rect,
+            &p,
+            !self.is_translating(),
+            &engine_options,
+            self.engine.index(),
+        );
+        if header_action.toggle_theme {
             self.dark = !self.dark;
             theme::apply_theme(&ctx, self.dark);
             ctx.request_repaint();
             return;
+        }
+        if let Some(index) = header_action.selected_engine
+            && let Some(&engine) = Engine::ALL.get(index)
+        {
+            self.set_engine(engine);
+            ctx.request_repaint();
         }
 
         // 语言桥

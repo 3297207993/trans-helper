@@ -3,7 +3,9 @@
 //! 需要外网与本地代理（`HTTP_PROXY` / `HTTPS_PROXY`），运行：
 //! `cargo test --test translator -- --nocapture`
 
-use trans_helper::{GoogleClients5, GoogleGtx, Lang, Translator};
+use trans_helper::{
+    BingTranslator, DeepLOneshot, GoogleClients5, GoogleGtx, Lang, Translator, YoudaoWeb,
+};
 
 #[tokio::test]
 async fn google_clients5_translates_via_trait() {
@@ -114,6 +116,125 @@ async fn engines_can_be_used_as_dyn_translator() {
 }
 
 #[tokio::test]
+async fn youdao_translates_via_trait() {
+    let engine = YoudaoWeb::default();
+    assert_eq!(engine.name(), "youdao-web");
+
+    let zh = engine
+        .translate("hello world", Some(Lang::En), Lang::ZhHans)
+        .await
+        .expect("有道英译中失败");
+    assert!(zh.contains("你好"), "有道英译中结果不符合预期: {zh:?}");
+
+    let en = engine
+        .translate("你好世界", None, Lang::En)
+        .await
+        .expect("有道中译英失败");
+    assert!(
+        en.to_lowercase().contains("hello"),
+        "有道中译英结果不符合预期: {en:?}"
+    );
+
+    let hant = engine
+        .translate("computer", Some(Lang::En), Lang::ZhHant)
+        .await
+        .expect("有道英译繁失败");
+    assert!(hant.contains("電腦"), "有道英译繁结果不符合预期: {hant:?}");
+}
+
+#[tokio::test]
+async fn bing_translates_via_trait() {
+    let engine = BingTranslator::default();
+    assert_eq!(engine.name(), "bing-web");
+
+    let zh = engine
+        .translate("hello world", Some(Lang::En), Lang::ZhHans)
+        .await
+        .expect("Bing 英译中失败");
+    assert!(zh.contains("你好"), "Bing 英译中结果不符合预期: {zh:?}");
+
+    // 复用缓存的 token，自动检测源语言
+    let en = engine
+        .translate("你好世界", None, Lang::En)
+        .await
+        .expect("Bing 自动检测失败");
+    assert!(
+        en.to_lowercase().contains("hello"),
+        "Bing 自动检测结果不符合预期: {en:?}"
+    );
+}
+
+#[tokio::test]
+async fn deepl_translates_via_trait() {
+    let engine = DeepLOneshot::default();
+    assert_eq!(engine.name(), "deepl-oneshot");
+
+    let zh = engine
+        .translate("hello world", Some(Lang::En), Lang::ZhHans)
+        .await
+        .expect("DeepL 英译中失败");
+    assert!(zh.contains("你好"), "DeepL 英译中结果不符合预期: {zh:?}");
+
+    let hant = engine
+        .translate("computer", Some(Lang::En), Lang::ZhHant)
+        .await
+        .expect("DeepL 英译繁失败");
+    assert!(
+        hant.contains("電腦"),
+        "DeepL 英译繁结果不符合预期: {hant:?}"
+    );
+
+    let en = engine
+        .translate("你好世界", None, Lang::En)
+        .await
+        .expect("DeepL 自动检测失败");
+    assert!(
+        en.to_lowercase().contains("hello"),
+        "DeepL 自动检测结果不符合预期: {en:?}"
+    );
+}
+
+#[test]
+fn new_engines_report_supported_languages() {
+    let youdao = YoudaoWeb::default();
+    assert!(youdao.supported_languages().contains(&Lang::ZhHant));
+    assert!(!youdao.supported_languages().contains(&Lang::Pl));
+    assert!(!youdao.supported_languages().contains(&Lang::Tr));
+
+    let bing = BingTranslator::default();
+    assert_eq!(bing.supported_languages(), Lang::ALL);
+
+    let deepl = DeepLOneshot::default();
+    assert!(deepl.supported_languages().contains(&Lang::ZhHant));
+    assert!(!deepl.supported_languages().contains(&Lang::Th));
+}
+
+#[tokio::test]
+async fn unsupported_languages_fail_before_request() {
+    // 指向一个不可用的本地代理：如果实现真的发了请求，测试会因连接失败而报错。
+    let unreachable = reqwest::Client::builder()
+        .proxy(reqwest::Proxy::all("http://127.0.0.1:9").expect("构造代理失败"))
+        .build()
+        .expect("构建客户端失败");
+
+    let youdao = YoudaoWeb::new(unreachable.clone());
+    assert!(matches!(
+        youdao.translate("hello", None, Lang::Pl).await,
+        Err(trans_helper::TranslateError::UnsupportedLanguage { .. })
+    ));
+
+    let deepl = DeepLOneshot::new(unreachable.clone());
+    assert!(matches!(
+        deepl.translate("hello", None, Lang::Th).await,
+        Err(trans_helper::TranslateError::UnsupportedLanguage { .. })
+    ));
+    assert!(matches!(
+        deepl.translate("hello", Some(Lang::Th), Lang::En).await,
+        Err(trans_helper::TranslateError::UnsupportedLanguage { .. })
+    ));
+}
+
+#[tokio::test]
 async fn empty_text_short_circuits_without_request() {
     // 指向一个不可用的本地代理：如果实现真的发了请求，测试会因连接失败而报错。
     let unreachable = reqwest::Client::builder()
@@ -121,9 +242,12 @@ async fn empty_text_short_circuits_without_request() {
         .build()
         .expect("构建客户端失败");
 
-    let engines: [&dyn Translator; 2] = [
+    let engines: [&dyn Translator; 5] = [
         &GoogleClients5::new(unreachable.clone()),
-        &GoogleGtx::new(unreachable),
+        &GoogleGtx::new(unreachable.clone()),
+        &YoudaoWeb::new(unreachable.clone()),
+        &BingTranslator::new(unreachable.clone()),
+        &DeepLOneshot::new(unreachable),
     ];
     for engine in engines {
         let out = engine
