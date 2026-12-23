@@ -599,64 +599,11 @@ fn lang_label(lang: Lang) -> &'static str {
 // 应用图标
 // ---------------------------------------------------------------------------
 
-fn segment_distance(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
-    let (dx, dy) = (bx - ax, by - ay);
-    let len2 = dx * dx + dy * dy;
-    let t = if len2 > 0.0 {
-        (((px - ax) * dx + (py - ay) * dy) / len2).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    let cx = ax + t * dx;
-    let cy = ay + t * dy;
-    ((px - cx).powi(2) + (py - cy).powi(2)).sqrt()
-}
+/// 窗体图标资源，由 `cargo run --example generate_icon` 生成；
+/// 可执行文件图标在 Windows 上由 `build.rs` 嵌入同一套图形的 ICO。
+const ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
 
-/// 程序化生成 64×64 应用图标：强调色圆角方块 + 一对反向箭头。
+/// 解码内嵌的 PNG 作为窗体图标。
 fn app_icon() -> egui::IconData {
-    const SIZE: u32 = 64;
-    const ACCENT: [u8; 3] = [0x36, 0x58, 0xE8];
-    let mut rgba = vec![0u8; (SIZE * SIZE * 4) as usize];
-
-    for y in 0..SIZE {
-        for x in 0..SIZE {
-            let px = x as f32 + 0.5;
-            let py = y as f32 + 0.5;
-
-            // 圆角方块的符号距离
-            let qx = (px - 32.0).abs() - (32.0 - 14.0);
-            let qy = (py - 32.0).abs() - (32.0 - 14.0);
-            let box_d =
-                (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt() + qx.max(qy).min(0.0) - 14.0;
-            let box_cover = (0.5 - box_d).clamp(0.0, 1.0);
-            if box_cover <= 0.0 {
-                continue;
-            }
-
-            // 白色双向箭头
-            let seg =
-                |ax: f32, ay: f32, bx: f32, by: f32| segment_distance(px, py, ax, ay, bx, by) - 2.4;
-            let arrow_d = seg(17.0, 24.0, 45.0, 24.0)
-                .min(seg(36.0, 15.0, 45.0, 24.0))
-                .min(seg(36.0, 33.0, 45.0, 24.0))
-                .min(seg(47.0, 40.0, 19.0, 40.0))
-                .min(seg(28.0, 31.0, 19.0, 40.0))
-                .min(seg(28.0, 49.0, 19.0, 40.0));
-            let arrow_cover = (0.5 - arrow_d).clamp(0.0, 1.0);
-
-            let i = ((y * SIZE + x) * 4) as usize;
-            for c in 0..3 {
-                let base = ACCENT[c] as f32;
-                let mixed = base + (255.0 - base) * arrow_cover;
-                rgba[i + c] = mixed.round() as u8;
-            }
-            rgba[i + 3] = (box_cover * 255.0).round() as u8;
-        }
-    }
-
-    egui::IconData {
-        rgba,
-        width: SIZE,
-        height: SIZE,
-    }
+    eframe::icon_data::from_png_bytes(ICON_PNG).expect("内置应用图标不是有效的 PNG")
 }

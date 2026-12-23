@@ -4,6 +4,7 @@
 //! 各平台的语言代码换算由引擎实现内部完成。也可以装入 `Box<dyn Translator>` 按需切换。
 
 pub mod google;
+pub mod icon;
 pub mod lang;
 pub mod translator;
 
