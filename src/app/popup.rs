@@ -19,6 +19,8 @@ use trans_helper::Lang;
 use super::lang_label;
 use crate::app::theme::{Palette, bold_font};
 
+/// 浮窗标题；Windows 下也用于按标题找回隐藏创建的浮窗。
+const POPUP_TITLE: &str = "trans-helper 划词翻译";
 /// 翻译卡片尺寸（逻辑点）。
 pub const CARD_SIZE: Vec2 = vec2(400.0, 260.0);
 /// 工具条尺寸（逻辑点）：按钮按实际字宽居中排布，宽度留少量余量。
@@ -88,6 +90,8 @@ pub struct Popup {
     pub copied_until: Option<Instant>,
     /// 是否已经获得过焦点：避免窗口刚创建、焦点状态尚未到来时被「失焦关闭」误杀。
     pub seen_focus: bool,
+    /// 是否已经完成首次显示（Windows 下先隐藏创建，禁用系统过渡后再显示）。
+    pub revealed: bool,
     /// 视口回调产生、等待 `App::logic` 处理的动作。
     pub action: Option<Action>,
 }
@@ -120,6 +124,7 @@ impl PopupHandle {
             state: State::Pending,
             copied_until: None,
             seen_focus: false,
+            revealed: false,
             action: None,
         };
         Self {
@@ -157,15 +162,71 @@ impl PopupHandle {
 
 /// 浮窗视口配置：无边框、不可缩放、不进任务栏、置顶，位置在 `anchor`。
 fn builder_at(anchor: Pos2, size: Vec2) -> egui::ViewportBuilder {
-    egui::ViewportBuilder::default()
-        .with_title("trans-helper 划词翻译")
+    let builder = egui::ViewportBuilder::default()
+        .with_title(POPUP_TITLE)
         .with_decorations(false)
         .with_resizable(false)
         .with_taskbar(false)
         .with_has_shadow(true)
         .with_always_on_top()
         .with_inner_size(size)
-        .with_position(anchor)
+        .with_position(anchor);
+    // Windows 下先隐藏创建：等 `try_reveal` 关掉 DWM 过渡动画后再显示，
+    // 否则窗口一创建系统就开始播放打开动画。
+    #[cfg(windows)]
+    let builder = builder.with_visible(false);
+    builder
+}
+
+/// 浮窗首次显示。Windows 下等窗口创建出来后，先禁用 DWM 过渡动画再显示，
+/// 去掉 Windows 11 新窗口的弹出动画；其他平台直接显示。
+///
+/// 返回 `false` 表示窗口还没创建好，调用方下一帧重试。
+pub fn try_reveal(ctx: &egui::Context) -> bool {
+    #[cfg(windows)]
+    {
+        let Some(hwnd) = find_popup_window() else {
+            return false;
+        };
+        disable_transitions(hwnd);
+        ctx.send_viewport_cmd_to(viewport_id(), egui::ViewportCommand::Visible(true));
+        true
+    }
+    #[cfg(not(windows))]
+    {
+        ctx.send_viewport_cmd_to(viewport_id(), egui::ViewportCommand::Visible(true));
+        true
+    }
+}
+
+/// 按标题查找隐藏创建的浮窗（`FindWindowW` 也能找到不可见窗口）。
+#[cfg(windows)]
+fn find_popup_window() -> Option<windows::Win32::Foundation::HWND> {
+    use windows::Win32::UI::WindowsAndMessaging::FindWindowW;
+    use windows::core::PCWSTR;
+
+    let title: Vec<u16> = POPUP_TITLE.encode_utf16().chain([0]).collect();
+    match unsafe { FindWindowW(PCWSTR::null(), PCWSTR(title.as_ptr())) } {
+        Ok(hwnd) if !hwnd.0.is_null() => Some(hwnd),
+        _ => None,
+    }
+}
+
+/// 禁用该窗口的 DWM 过渡动画（Windows 8+）。
+#[cfg(windows)]
+fn disable_transitions(hwnd: windows::Win32::Foundation::HWND) {
+    use windows::Win32::Graphics::Dwm::{DWMWA_TRANSITIONS_FORCEDISABLED, DwmSetWindowAttribute};
+    use windows::core::BOOL;
+
+    let disable = BOOL(1);
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_TRANSITIONS_FORCEDISABLED,
+            (&disable as *const BOOL).cast(),
+            std::mem::size_of::<BOOL>() as u32,
+        );
+    }
 }
 
 fn is_han(c: char) -> bool {

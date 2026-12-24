@@ -527,6 +527,21 @@ impl App {
         }
     }
 
+    /// 浮窗是隐藏创建的：等窗口创建好之后的下一轮，先设置禁用系统过渡动画，
+    /// 再让它显示出来。窗口尚未就绪时请求下一帧重试。
+    fn reveal_popup(&mut self, ctx: &egui::Context) {
+        let Some(popup) = &self.popup else { return };
+        if popup.lock().revealed {
+            return;
+        }
+        if popup::try_reveal(ctx) {
+            popup.lock().revealed = true;
+            ctx.request_repaint_of(popup::viewport_id());
+        } else {
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
+        }
+    }
+
     /// 点关闭按钮时隐藏到托盘；托盘不可用或正在退出时放行。
     fn handle_close_request(&mut self, ctx: &egui::Context) {
         if self.quitting || self.tray.is_none() {
@@ -835,6 +850,7 @@ impl eframe::App for App {
         self.poll_popup_translation(ctx);
         self.handle_close_request(ctx);
         self.show_popup(ctx);
+        self.reveal_popup(ctx);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
