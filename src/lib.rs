@@ -5,5 +5,6 @@
 
 pub mod icon;
 pub mod translator;
+mod util;
 
 pub use translator::{Engine, Lang, TranslateError, Translator};

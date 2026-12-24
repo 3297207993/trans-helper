@@ -16,9 +16,9 @@ use serde::Deserialize;
 
 use super::lang::Lang;
 use crate::translator::{
-    BROWSER_UA, TranslateError, Translator, new_uuid, read_json, read_ok_body, source_code,
-    target_code,
+    BROWSER_UA, TranslateError, Translator, read_json, read_ok_body, source_code, target_code,
 };
+use crate::util::new_anonymous_uuid;
 
 const KEY_ENDPOINT: &str = "https://dict-trans.youdao.com/translate/key";
 const TRANSLATE_ENDPOINT: &str = "https://dict-trans.youdao.com/webtranslate/sse";
@@ -179,7 +179,7 @@ impl YoudaoWeb {
     pub fn new(client: reqwest::Client) -> Self {
         Self {
             client,
-            yduuid: new_uuid(),
+            yduuid: new_anonymous_uuid(),
         }
     }
 

@@ -18,7 +18,8 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
 use super::lang::Lang;
-use crate::translator::{TranslateError, Translator, new_uuid, read_json};
+use crate::translator::{TranslateError, Translator, read_json};
+use crate::util::new_anonymous_uuid;
 
 const ENDPOINT: &str = "https://oneshot-free.www.deepl.com/v1/translate";
 const APP_VERSION: &str = "26.52";
@@ -148,8 +149,8 @@ impl DeepLOneshot {
     pub fn new(client: reqwest::Client) -> Self {
         Self {
             client,
-            instance_id: new_uuid(),
-            session_id: new_uuid(),
+            instance_id: new_anonymous_uuid(),
+            session_id: new_anonymous_uuid(),
         }
     }
 }
