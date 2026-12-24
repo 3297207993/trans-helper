@@ -5,7 +5,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use serde_json::Value;
 
-use crate::lang::Lang;
+use super::lang::Lang;
 use crate::translator::{
     BROWSER_UA, TranslateError, Translator, read_json, source_code, target_code,
 };

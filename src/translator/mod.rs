@@ -2,6 +2,7 @@ mod bing;
 mod deepl;
 mod engine;
 mod google;
+mod lang;
 mod translator;
 mod youdao;
 
@@ -10,4 +11,5 @@ pub(crate) use translator::{
 };
 
 pub use engine::Engine;
+pub use lang::Lang;
 pub use translator::{TranslateError, Translator};

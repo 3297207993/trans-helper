@@ -14,7 +14,7 @@ use md5::{Digest, Md5};
 use reqwest::multipart;
 use serde::Deserialize;
 
-use crate::lang::Lang;
+use super::lang::Lang;
 use crate::translator::{
     BROWSER_UA, TranslateError, Translator, new_uuid, read_json, read_ok_body, source_code,
     target_code,

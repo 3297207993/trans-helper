@@ -17,7 +17,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
-use crate::lang::Lang;
+use super::lang::Lang;
 use crate::translator::{TranslateError, Translator, new_uuid, read_json};
 
 const ENDPOINT: &str = "https://oneshot-free.www.deepl.com/v1/translate";
