@@ -15,7 +15,10 @@ reqwest = { version = "0.13.5", features = ["json", "cookies", "gzip", "query", 
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 tokio = { version = "1.55.0", features = ["macros", "rt-multi-thread", "time"] }
-# 关闭默认特性以避开 Linux 专属的 gtk / libxdo 依赖
+
+# 系统托盘（Windows / macOS）。关闭默认特性以避开 Linux 专属的 gtk / libxdo 依赖；
+# Linux 下 tray-icon 必须启用 gtk（libappindicator）才能编译，因此不引入，改用托盘占位实现。
+[target.'cfg(not(target_os = "linux"))'.dependencies]
 tray-icon = { version = "0.24", default-features = false }
 
 # 浮窗定位与自身窗口过滤用的 Win32 API（勾子与取词由上面的库负责）

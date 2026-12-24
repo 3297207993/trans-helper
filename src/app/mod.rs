@@ -3,6 +3,10 @@ mod capture;
 mod popup;
 mod selection;
 mod theme;
+#[cfg(not(target_os = "linux"))]
+mod tray;
+#[cfg(target_os = "linux")]
+#[path = "tray_linux.rs"]
 mod tray;
 mod widgets;
 
