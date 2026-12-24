@@ -20,6 +20,8 @@ tray-icon = { version = "0.24", default-features = false }
 
 # 浮窗定位与自身窗口过滤用的 Win32 API（勾子与取词由上面的库负责）
 [target.'cfg(windows)'.dependencies]
+# 无障碍取词：Windows UI Automation（TextPattern）
+uiautomation = "0.26"
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
@@ -27,6 +29,14 @@ windows = { version = "0.62", features = [
     "Win32_UI_HiDpi",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+# 无障碍取词：macOS Accessibility API（AXUIElement）
+[target.'cfg(target_os = "macos")'.dependencies]
+axuielement = "0.11"
+
+# 无障碍取词：Linux AT-SPI2（zbus feature 用于重新导出 zbus 的类型）
+[target.'cfg(target_os = "linux")'.dependencies]
+atspi = { version = "0.30", features = ["zbus"] }
 
 [build-dependencies]
 embed-resource = "3"

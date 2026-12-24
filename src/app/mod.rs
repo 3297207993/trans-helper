@@ -1,4 +1,5 @@
 //! trans-helper 桌面端：一个基于 egui 的翻译界面。
+mod capture;
 mod popup;
 mod selection;
 mod theme;
@@ -337,14 +338,14 @@ impl App {
         false
     }
 
-    /// 在后台调用 `get-selected-text` 取词（阻塞调用，放到阻塞线程池）。
+    /// 在后台取词（阻塞调用，放到阻塞线程池）：优先无障碍接口，失败时回退到剪贴板。
     fn start_capture(&mut self, ctx: &egui::Context, sel: DragSelect) {
         self.selection_gen = self.selection_gen.wrapping_add(1);
         let generation = self.selection_gen;
         let (tx, rx) = mpsc::channel();
         let ctx = ctx.clone();
         self.runtime.spawn_blocking(move || {
-            let result = get_selected_text::get_selected_text().map_err(|e| e.to_string());
+            let result = capture::selected_text(sel.x, sel.y);
             let _ = tx.send((generation, sel, result));
             ctx.request_repaint_of(egui::ViewportId::ROOT);
         });
