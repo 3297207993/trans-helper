@@ -3,13 +3,13 @@
 //! 需要外网与本地代理（`HTTP_PROXY` / `HTTPS_PROXY`），运行：
 //! `cargo test --test translator -- --nocapture`
 
-use trans_helper::{
-    BingTranslator, DeepLOneshot, GoogleClients5, GoogleGtx, Lang, Translator, YoudaoWeb,
-};
+use std::sync::Arc;
+
+use trans_helper::{Engine, Lang, Translator};
 
 #[tokio::test]
 async fn google_clients5_translates_via_trait() {
-    let engine = GoogleClients5::default();
+    let engine = Engine::Google.create();
     assert_eq!(engine.name(), "google-clients5");
 
     let zh = engine
@@ -31,7 +31,7 @@ async fn google_clients5_translates_via_trait() {
 /// 简繁中文必须在实现内部映射为不同的 Google 代码，而不是都落到同一个 `zh`。
 #[tokio::test]
 async fn chinese_variants_map_to_distinct_codes() {
-    let engine = GoogleClients5::default();
+    let engine = Engine::Google.create();
 
     let hans = engine
         .translate("computer", Some(Lang::En), Lang::ZhHans)
@@ -49,7 +49,7 @@ async fn chinese_variants_map_to_distinct_codes() {
 
 #[tokio::test]
 async fn google_gtx_translates_via_trait() {
-    let engine = GoogleGtx::default();
+    let engine = Engine::GoogleGtx.create();
     assert_eq!(engine.name(), "google-gtx");
 
     let zh = engine
@@ -61,7 +61,7 @@ async fn google_gtx_translates_via_trait() {
 
 #[tokio::test]
 async fn google_gtx_joins_multiple_segments() {
-    let engine = GoogleGtx::default();
+    let engine = Engine::GoogleGtx.create();
     let zh = engine
         .translate("Hello world. How are you?", Some(Lang::En), Lang::ZhHans)
         .await
@@ -74,7 +74,7 @@ async fn google_gtx_joins_multiple_segments() {
 
 #[tokio::test]
 async fn google_engines_support_auto_source_detection() {
-    let engines: [&dyn Translator; 2] = [&GoogleClients5::default(), &GoogleGtx::default()];
+    let engines = [Engine::Google.create(), Engine::GoogleGtx.create()];
     for engine in engines {
         let zh = engine
             .translate("hello world", None, Lang::ZhHans)
@@ -90,7 +90,7 @@ async fn google_engines_support_auto_source_detection() {
 
 #[test]
 fn google_engines_report_supported_languages() {
-    let engines: [&dyn Translator; 2] = [&GoogleClients5::default(), &GoogleGtx::default()];
+    let engines = [Engine::Google.create(), Engine::GoogleGtx.create()];
     for engine in engines {
         assert_eq!(engine.supported_languages(), Lang::ALL, "{}", engine.name());
         assert!(engine.supported_languages().contains(&Lang::ZhHans));
@@ -100,10 +100,8 @@ fn google_engines_report_supported_languages() {
 
 #[tokio::test]
 async fn engines_can_be_used_as_dyn_translator() {
-    let engines: Vec<Box<dyn Translator>> = vec![
-        Box::new(GoogleClients5::default()),
-        Box::new(GoogleGtx::default()),
-    ];
+    let engines: Vec<Arc<dyn Translator>> =
+        vec![Engine::Google.create(), Engine::GoogleGtx.create()];
 
     for engine in engines {
         let out = engine
@@ -117,7 +115,7 @@ async fn engines_can_be_used_as_dyn_translator() {
 
 #[tokio::test]
 async fn youdao_translates_via_trait() {
-    let engine = YoudaoWeb::default();
+    let engine = Engine::Youdao.create();
     assert_eq!(engine.name(), "youdao-web");
 
     let zh = engine
@@ -144,7 +142,7 @@ async fn youdao_translates_via_trait() {
 
 #[tokio::test]
 async fn bing_translates_via_trait() {
-    let engine = BingTranslator::default();
+    let engine = Engine::Bing.create();
     assert_eq!(engine.name(), "bing-web");
 
     let zh = engine
@@ -166,7 +164,7 @@ async fn bing_translates_via_trait() {
 
 #[tokio::test]
 async fn deepl_translates_via_trait() {
-    let engine = DeepLOneshot::default();
+    let engine = Engine::DeepL.create();
     assert_eq!(engine.name(), "deepl-oneshot");
 
     let zh = engine
@@ -196,64 +194,15 @@ async fn deepl_translates_via_trait() {
 
 #[test]
 fn new_engines_report_supported_languages() {
-    let youdao = YoudaoWeb::default();
+    let youdao = Engine::Youdao.create();
     assert!(youdao.supported_languages().contains(&Lang::ZhHant));
     assert!(!youdao.supported_languages().contains(&Lang::Pl));
     assert!(!youdao.supported_languages().contains(&Lang::Tr));
 
-    let bing = BingTranslator::default();
+    let bing = Engine::Bing.create();
     assert_eq!(bing.supported_languages(), Lang::ALL);
 
-    let deepl = DeepLOneshot::default();
+    let deepl = Engine::DeepL.create();
     assert!(deepl.supported_languages().contains(&Lang::ZhHant));
     assert!(!deepl.supported_languages().contains(&Lang::Th));
-}
-
-#[tokio::test]
-async fn unsupported_languages_fail_before_request() {
-    // 指向一个不可用的本地代理：如果实现真的发了请求，测试会因连接失败而报错。
-    let unreachable = reqwest::Client::builder()
-        .proxy(reqwest::Proxy::all("http://127.0.0.1:9").expect("构造代理失败"))
-        .build()
-        .expect("构建客户端失败");
-
-    let youdao = YoudaoWeb::new(unreachable.clone());
-    assert!(matches!(
-        youdao.translate("hello", None, Lang::Pl).await,
-        Err(trans_helper::TranslateError::UnsupportedLanguage { .. })
-    ));
-
-    let deepl = DeepLOneshot::new(unreachable.clone());
-    assert!(matches!(
-        deepl.translate("hello", None, Lang::Th).await,
-        Err(trans_helper::TranslateError::UnsupportedLanguage { .. })
-    ));
-    assert!(matches!(
-        deepl.translate("hello", Some(Lang::Th), Lang::En).await,
-        Err(trans_helper::TranslateError::UnsupportedLanguage { .. })
-    ));
-}
-
-#[tokio::test]
-async fn empty_text_short_circuits_without_request() {
-    // 指向一个不可用的本地代理：如果实现真的发了请求，测试会因连接失败而报错。
-    let unreachable = reqwest::Client::builder()
-        .proxy(reqwest::Proxy::all("http://127.0.0.1:9").expect("构造代理失败"))
-        .build()
-        .expect("构建客户端失败");
-
-    let engines: [&dyn Translator; 5] = [
-        &GoogleClients5::new(unreachable.clone()),
-        &GoogleGtx::new(unreachable.clone()),
-        &YoudaoWeb::new(unreachable.clone()),
-        &BingTranslator::new(unreachable.clone()),
-        &DeepLOneshot::new(unreachable),
-    ];
-    for engine in engines {
-        let out = engine
-            .translate("", Some(Lang::En), Lang::ZhHans)
-            .await
-            .unwrap_or_else(|e| panic!("{} 对空文本不应发起请求: {e}", engine.name()));
-        assert_eq!(out, "", "{} 对空文本应返回空字符串", engine.name());
-    }
 }

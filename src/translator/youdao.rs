@@ -159,9 +159,9 @@ struct KeyData {
 ///
 /// ```no_run
 /// # async fn demo() -> Result<(), trans_helper::TranslateError> {
-/// use trans_helper::{Lang, Translator, YoudaoWeb};
+/// use trans_helper::{Engine, Lang, Translator};
 ///
-/// let engine = YoudaoWeb::default();
+/// let engine = Engine::Youdao.create();
 /// let zh = engine.translate("hello world", Some(Lang::En), Lang::ZhHans).await?;
 /// assert!(zh.contains("你好"));
 /// # Ok(())
@@ -383,5 +383,21 @@ mod tests {
         assert!(!SUPPORTED_LANGS.contains(&Lang::Pl));
         assert!(!SUPPORTED_LANGS.contains(&Lang::Tr));
         assert!(SUPPORTED_LANGS.contains(&Lang::ZhHant));
+    }
+
+    #[tokio::test]
+    async fn unsupported_and_empty_text_short_circuit_without_request() {
+        let engine = YoudaoWeb::new(crate::translator::translator::unreachable_client());
+        assert!(matches!(
+            engine.translate("hello", None, Lang::Pl).await,
+            Err(TranslateError::UnsupportedLanguage { .. })
+        ));
+        assert_eq!(
+            engine
+                .translate("", Some(Lang::En), Lang::ZhHans)
+                .await
+                .unwrap(),
+            ""
+        );
     }
 }

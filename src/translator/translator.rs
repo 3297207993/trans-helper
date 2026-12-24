@@ -173,12 +173,12 @@ pub(crate) fn new_uuid() -> String {
 /// 调用方只使用统一的 [`Lang`] 表示语言；平台自己的语言代码（百度 `jp`/`kor`、
 /// DeepL `ZH`、Bing `zh-Hans` 等）和自动检测写法由各实现内部换算。
 ///
-/// 当前实现：
-/// - [`GoogleClients5`](crate::GoogleClients5)：Google clients5 端点（推荐）
-/// - [`GoogleGtx`](crate::GoogleGtx)：Google gtx 端点
-/// - [`YoudaoWeb`](crate::YoudaoWeb)：有道网页版 `webtranslate` 端点
-/// - [`BingTranslator`](crate::BingTranslator)：Bing 网页版 `ttranslatev3` 端点
-/// - [`DeepLOneshot`](crate::DeepLOneshot)：DeepL `oneshot-free` 端点
+/// 当前实现（通过 [`Engine`](crate::Engine) 工厂创建）：
+/// - `Engine::Google`：Google clients5 端点（推荐）
+/// - `Engine::GoogleGtx`：Google gtx 端点
+/// - `Engine::Youdao`：有道网页版 `webtranslate` 端点
+/// - `Engine::Bing`：Bing 网页版 `ttranslatev3` 端点
+/// - `Engine::DeepL`：DeepL `oneshot-free` 端点
 #[async_trait]
 pub trait Translator: Send + Sync {
     /// 引擎标识，如 `"google-clients5"`，用于日志与错误提示。
@@ -199,6 +199,15 @@ pub trait Translator: Send + Sync {
         source: Option<Lang>,
         target: Lang,
     ) -> Result<String, TranslateError>;
+}
+
+/// 指向不可用本地代理的客户端：若实现真的发起了请求，测试会因连接失败而报错。
+#[cfg(test)]
+pub(crate) fn unreachable_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .proxy(reqwest::Proxy::all("http://127.0.0.1:9").expect("构造代理失败"))
+        .build()
+        .expect("构建客户端失败")
 }
 
 #[cfg(test)]

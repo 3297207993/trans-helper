@@ -63,9 +63,9 @@ fn api_code(lang: Lang) -> Option<&'static str> {
 ///
 /// ```no_run
 /// # async fn demo() -> Result<(), trans_helper::TranslateError> {
-/// use trans_helper::{GoogleClients5, Lang, Translator};
+/// use trans_helper::{Engine, Lang, Translator};
 ///
-/// let engine = GoogleClients5::default();
+/// let engine = Engine::Google.create();
 /// let zh = engine.translate("hello world", Some(Lang::En), Lang::ZhHans).await?;
 /// assert!(zh.contains("你好"));
 ///
@@ -172,9 +172,9 @@ impl Translator for GoogleClients5 {
 ///
 /// ```no_run
 /// # async fn demo() -> Result<(), trans_helper::TranslateError> {
-/// use trans_helper::{GoogleGtx, Lang, Translator};
+/// use trans_helper::{Engine, Lang, Translator};
 ///
-/// let engine = GoogleGtx::default();
+/// let engine = Engine::GoogleGtx.create();
 /// let zh = engine.translate("hello world", Some(Lang::En), Lang::ZhHans).await?;
 /// assert!(zh.contains("你好"));
 /// # Ok(())
@@ -254,5 +254,30 @@ impl Translator for GoogleGtx {
             ));
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn empty_text_short_circuits_without_request() {
+        let client = crate::translator::translator::unreachable_client();
+        let clients5 = GoogleClients5::new(client.clone());
+        let gtx = GoogleGtx::new(client);
+        assert_eq!(
+            clients5
+                .translate("", Some(Lang::En), Lang::ZhHans)
+                .await
+                .unwrap(),
+            ""
+        );
+        assert_eq!(
+            gtx.translate("", Some(Lang::En), Lang::ZhHans)
+                .await
+                .unwrap(),
+            ""
+        );
     }
 }

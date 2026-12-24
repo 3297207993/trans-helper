@@ -98,9 +98,9 @@ struct BingAuth {
 ///
 /// ```no_run
 /// # async fn demo() -> Result<(), trans_helper::TranslateError> {
-/// use trans_helper::{BingTranslator, Lang, Translator};
+/// use trans_helper::{Engine, Lang, Translator};
 ///
-/// let engine = BingTranslator::default();
+/// let engine = Engine::Bing.create();
 /// let zh = engine.translate("hello world", Some(Lang::En), Lang::ZhHans).await?;
 /// assert!(zh.contains("你好"));
 /// # Ok(())
@@ -318,6 +318,18 @@ mod tests {
         assert_eq!(
             source_code("bing-web", Some(Lang::En), AUTO_SOURCE, api_code).unwrap(),
             "en"
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_text_short_circuits_without_request() {
+        let engine = BingTranslator::new(crate::translator::translator::unreachable_client());
+        assert_eq!(
+            engine
+                .translate("", Some(Lang::En), Lang::ZhHans)
+                .await
+                .unwrap(),
+            ""
         );
     }
 }

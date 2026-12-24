@@ -1,6 +1,4 @@
 //! trans-helper 桌面端：一个基于 egui 的翻译界面。
-
-mod engine;
 mod theme;
 mod widgets;
 
@@ -8,9 +6,8 @@ use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Align, FontId, Layout, Rect, pos2, vec2};
-use trans_helper::{Lang, Translator};
+use trans_helper::{Engine, Lang, Translator};
 
-use self::engine::Engine;
 use self::theme::Palette;
 use self::widgets::{CardAction, ChipIcon, ChipVariant, Placeholder, Tone};
 

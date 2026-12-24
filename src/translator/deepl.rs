@@ -128,9 +128,9 @@ struct Translation {
 ///
 /// ```no_run
 /// # async fn demo() -> Result<(), trans_helper::TranslateError> {
-/// use trans_helper::{DeepLOneshot, Lang, Translator};
+/// use trans_helper::{Engine, Lang, Translator};
 ///
-/// let engine = DeepLOneshot::default();
+/// let engine = Engine::DeepL.create();
 /// let zh = engine.translate("hello world", Some(Lang::En), Lang::ZhHans).await?;
 /// assert!(zh.contains("你好"));
 /// # Ok(())
@@ -282,5 +282,25 @@ mod tests {
         assert!(!SUPPORTED_LANGS.contains(&Lang::Th));
         assert!(SUPPORTED_LANGS.contains(&Lang::Ar));
         assert!(SUPPORTED_LANGS.contains(&Lang::Vi));
+    }
+
+    #[tokio::test]
+    async fn unsupported_and_empty_text_short_circuit_without_request() {
+        let engine = DeepLOneshot::new(crate::translator::translator::unreachable_client());
+        assert!(matches!(
+            engine.translate("hello", None, Lang::Th).await,
+            Err(TranslateError::UnsupportedLanguage { .. })
+        ));
+        assert!(matches!(
+            engine.translate("hello", Some(Lang::Th), Lang::En).await,
+            Err(TranslateError::UnsupportedLanguage { .. })
+        ));
+        assert_eq!(
+            engine
+                .translate("", Some(Lang::En), Lang::ZhHans)
+                .await
+                .unwrap(),
+            ""
+        );
     }
 }
