@@ -346,8 +346,9 @@ mod tests {
     fn endpoint_follows_redirected_page_origin() {
         // 无论最终落在哪个主机（www、cn 或其它地区域名），端点与 Origin 都与其同源
         for host in ["www.bing.com", "cn.bing.com", "jp.bing.com"] {
-            let url: reqwest::Url =
-                format!("https://{host}/translator?mkt=zh-CN").parse().unwrap();
+            let url: reqwest::Url = format!("https://{host}/translator?mkt=zh-CN")
+                .parse()
+                .unwrap();
             let (endpoint, origin) = endpoint_from_page_url(&url);
             assert_eq!(endpoint, format!("https://{host}/ttranslatev3"));
             assert_eq!(origin, format!("https://{host}"));

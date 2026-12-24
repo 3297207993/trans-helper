@@ -30,8 +30,7 @@ pub fn render(size: u32) -> Vec<u8> {
             // 圆角方块的符号距离
             let qx = (px - DESIGN_SIZE / 2.0).abs() - half_extent;
             let qy = (py - DESIGN_SIZE / 2.0).abs() - half_extent;
-            let box_d = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt()
-                + qx.max(qy).min(0.0)
+            let box_d = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt() + qx.max(qy).min(0.0)
                 - CORNER_RADIUS;
             let box_cover = ((half_pixel - box_d) * scale).clamp(0.0, 1.0);
             if box_cover <= 0.0 {
@@ -98,7 +97,10 @@ mod tests {
         assert_eq!(pixel(&rgba, size, 0, 0)[3], 0);
         assert_eq!(pixel(&rgba, size, size - 1, size - 1)[3], 0);
         // 方块内部底色为强调色
-        assert_eq!(pixel(&rgba, size, 10, 10), [ACCENT[0], ACCENT[1], ACCENT[2], 255]);
+        assert_eq!(
+            pixel(&rgba, size, 10, 10),
+            [ACCENT[0], ACCENT[1], ACCENT[2], 255]
+        );
         // 上方水平箭头的中点为白色
         let arrow = pixel(&rgba, size, 30, 24);
         assert_eq!(&arrow[..3], &[255, 255, 255]);

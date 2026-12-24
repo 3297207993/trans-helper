@@ -12,7 +12,9 @@ fn main() {
 
     // 图标资源缺失时放行构建，便于先运行 `cargo run --example generate_icon` 生成资源。
     if !Path::new("assets/icon.ico").exists() {
-        println!("cargo:warning=缺少 assets/icon.ico，请先运行 `cargo run --example generate_icon`");
+        println!(
+            "cargo:warning=缺少 assets/icon.ico，请先运行 `cargo run --example generate_icon`"
+        );
         return;
     }
 
