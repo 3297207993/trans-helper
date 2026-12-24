@@ -80,6 +80,8 @@ struct App {
     popup: Option<PopupHandle>,
     /// 等待浮窗翻译结果的通道。
     popup_pending: Option<mpsc::Receiver<PopupResult>>,
+    /// 常驻隐藏的浮窗是否已初始化完成（Windows 下已禁用 DWM 过渡动画）。
+    popup_ready: bool,
     /// 划词代数：每次新的取词或关闭浮窗都递增，用于丢弃过期的后台结果。
     selection_gen: u64,
 }
@@ -131,6 +133,7 @@ impl App {
             capture_pending: None,
             popup: None,
             popup_pending: None,
+            popup_ready: false,
             selection_gen: 0,
         }
     }
@@ -393,6 +396,9 @@ impl App {
             card_anchor,
             generation,
         ));
+        // 常驻浮窗已预热：同一轮 logic 末尾的 `show_popup` 会更新它的位置和尺寸，
+        // 随后处理 `Visible(true)` 直接显示，不再新建窗口。
+        ctx.send_viewport_cmd_to(popup::viewport_id(), egui::ViewportCommand::Visible(true));
         ctx.request_repaint_of(popup::viewport_id());
         ctx.request_repaint_of(egui::ViewportId::ROOT);
     }
@@ -497,7 +503,8 @@ impl App {
     fn close_popup(&mut self, ctx: &egui::Context) {
         if self.popup.take().is_some() {
             self.popup_pending = None;
-            ctx.send_viewport_cmd_to(popup::viewport_id(), egui::ViewportCommand::Close);
+            // 只隐藏不销毁：常驻窗口留给下一次划词直接复用
+            ctx.send_viewport_cmd_to(popup::viewport_id(), egui::ViewportCommand::Visible(false));
         }
     }
 
@@ -517,27 +524,37 @@ impl App {
 
     /// 在当前（根）视口的 pass 中声明浮窗视口。必须放在 `logic` 里而不是 `ui` 里：
     /// 主窗口隐藏到托盘时 `ui` 不会被调用，但划词浮窗仍需显示。
+    ///
+    /// 没有浮窗时也保持视口注册（隐藏），让原生窗口常驻预热；有浮窗时换成
+    /// 当前的尺寸/位置与绘制回调，由 `open_popup` 的 `Visible(true)` 显示出来。
     fn show_popup(&self, ctx: &egui::Context) {
-        if let Some(popup) = &self.popup {
-            let view = Arc::clone(&popup.view);
-            ctx.show_viewport_deferred(
-                popup::viewport_id(),
-                popup.viewport_builder(),
-                move |ui, _class| popup::draw(ui, &view),
-            );
+        match &self.popup {
+            Some(popup) => {
+                let view = Arc::clone(&popup.view);
+                ctx.show_viewport_deferred(
+                    popup::viewport_id(),
+                    popup.viewport_builder(),
+                    move |ui, _class| popup::draw(ui, &view),
+                );
+            }
+            None => {
+                ctx.show_viewport_deferred(
+                    popup::viewport_id(),
+                    popup::hidden_builder(),
+                    |_ui, _class| {},
+                );
+            }
         }
     }
 
-    /// 浮窗是隐藏创建的：等窗口创建好之后的下一轮，先设置禁用系统过渡动画，
-    /// 再让它显示出来。窗口尚未就绪时请求下一帧重试。
-    fn reveal_popup(&mut self, ctx: &egui::Context) {
-        let Some(popup) = &self.popup else { return };
-        if popup.lock().revealed {
+    /// 启动后把常驻隐藏的浮窗准备好（Windows 下禁用 DWM 过渡动画）。
+    /// 窗口尚未创建好时请求下一帧重试。
+    fn prepare_popup_window(&mut self, ctx: &egui::Context) {
+        if self.popup_ready {
             return;
         }
-        if popup::try_reveal(ctx) {
-            popup.lock().revealed = true;
-            ctx.request_repaint_of(popup::viewport_id());
+        if popup::prepare_window() {
+            self.popup_ready = true;
         } else {
             ctx.request_repaint_of(egui::ViewportId::ROOT);
         }
@@ -851,7 +868,7 @@ impl eframe::App for App {
         self.poll_popup_translation(ctx);
         self.handle_close_request(ctx);
         self.show_popup(ctx);
-        self.reveal_popup(ctx);
+        self.prepare_popup_window(ctx);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {

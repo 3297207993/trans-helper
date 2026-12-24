@@ -88,10 +88,8 @@ pub struct Popup {
     pub state: State,
     /// 「已复制」提示的截止时间（工具条复制原文 / 卡片复制译文共用）。
     pub copied_until: Option<Instant>,
-    /// 是否已经获得过焦点：避免窗口刚创建、焦点状态尚未到来时被「失焦关闭」误杀。
+    /// 是否已经获得过焦点：避免窗口刚显示、焦点状态尚未到来时被「失焦关闭」误杀。
     pub seen_focus: bool,
-    /// 是否已经完成首次显示（Windows 下先隐藏创建，禁用系统过渡后再显示）。
-    pub revealed: bool,
     /// 视口回调产生、等待 `App::logic` 处理的动作。
     pub action: Option<Action>,
 }
@@ -124,7 +122,6 @@ impl PopupHandle {
             state: State::Pending,
             copied_until: None,
             seen_focus: false,
-            revealed: false,
             action: None,
         };
         Self {
@@ -160,41 +157,46 @@ impl PopupHandle {
     }
 }
 
-/// 浮窗视口配置：无边框、不可缩放、不进任务栏、置顶，位置在 `anchor`。
-fn builder_at(anchor: Pos2, size: Vec2) -> egui::ViewportBuilder {
-    let builder = egui::ViewportBuilder::default()
+/// 浮窗的公共视口配置：无边框、不可缩放、不进任务栏、置顶、初始隐藏。
+///
+/// 浮窗在应用启动时就以隐藏状态常驻（原生窗口与 wgpu 交换链只创建一次），
+/// 划词时只需移动、调整尺寸并发送 `Visible(true)`，不再现场新建窗口。
+fn base_builder() -> egui::ViewportBuilder {
+    egui::ViewportBuilder::default()
         .with_title(POPUP_TITLE)
         .with_decorations(false)
         .with_resizable(false)
         .with_taskbar(false)
         .with_has_shadow(true)
         .with_always_on_top()
-        .with_inner_size(size)
-        .with_position(anchor);
-    // Windows 下先隐藏创建：等 `try_reveal` 关掉 DWM 过渡动画后再显示，
-    // 否则窗口一创建系统就开始播放打开动画。
-    #[cfg(windows)]
-    let builder = builder.with_visible(false);
-    builder
+        .with_visible(false)
 }
 
-/// 浮窗首次显示。Windows 下等窗口创建出来后，先禁用 DWM 过渡动画再显示，
-/// 去掉 Windows 11 新窗口的弹出动画；其他平台直接显示。
+/// 指定位置与尺寸的浮窗配置（工具条 / 翻译卡片）。
+fn builder_at(anchor: Pos2, size: Vec2) -> egui::ViewportBuilder {
+    base_builder().with_inner_size(size).with_position(anchor)
+}
+
+/// 没有浮窗时的隐藏配置：不指定位置，窗口停在上次的位置保持隐藏。
+pub fn hidden_builder() -> egui::ViewportBuilder {
+    base_builder().with_inner_size(BAR_SIZE)
+}
+
+/// 常驻浮窗预创建后的初始化（应用启动时调用一次）：Windows 下给隐藏的浮窗
+/// 关闭 DWM 过渡动画，之后每次显示/移动都是瞬时的，不会再播系统弹出动画。
 ///
 /// 返回 `false` 表示窗口还没创建好，调用方下一帧重试。
-pub fn try_reveal(ctx: &egui::Context) -> bool {
+pub fn prepare_window() -> bool {
     #[cfg(windows)]
     {
         let Some(hwnd) = find_popup_window() else {
             return false;
         };
         disable_transitions(hwnd);
-        ctx.send_viewport_cmd_to(viewport_id(), egui::ViewportCommand::Visible(true));
         true
     }
     #[cfg(not(windows))]
     {
-        ctx.send_viewport_cmd_to(viewport_id(), egui::ViewportCommand::Visible(true));
         true
     }
 }
