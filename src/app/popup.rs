@@ -11,8 +11,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
-    self, Align, Button, CornerRadius, FontId, Layout, Pos2, Rect, RichText, Stroke, Ui, Vec2,
-    pos2, vec2,
+    self, Align, Button, Color32, CornerRadius, CursorIcon, FontId, Layout, Painter, Pos2, Rect,
+    Response, RichText, Sense, Shadow, Shape, Stroke, StrokeKind, Ui, Vec2, pos2, vec2,
 };
 use trans_helper::Lang;
 
@@ -21,15 +21,18 @@ use crate::app::theme::{Palette, bold_font};
 
 /// 翻译卡片尺寸（逻辑点）。
 pub const CARD_SIZE: Vec2 = vec2(400.0, 260.0);
-/// 工具条尺寸（逻辑点）：左右留白 + 三个按钮宽度 + 两个间距。
-pub const BAR_SIZE: Vec2 = vec2(246.0, 38.0);
-/// 工具条按钮高度与宽度。
-const BAR_BTN_H: f32 = 28.0;
-const BAR_PAD_X: f32 = 6.0;
-const BAR_GAP: f32 = 4.0;
-const BAR_TRANSLATE_W: f32 = 54.0;
-const BAR_OPEN_W: f32 = 108.0;
-const BAR_COPY_W: f32 = 64.0;
+/// 工具条尺寸（逻辑点）：按钮按实际字宽居中排布，宽度留少量余量。
+pub const BAR_SIZE: Vec2 = vec2(304.0, 46.0);
+/// 工具条按钮高度、圆角与内部间距。
+const BAR_BTN_H: f32 = 32.0;
+const BAR_BTN_RADIUS: f32 = 10.0;
+const BAR_ICON: f32 = 14.0;
+const BAR_ICON_GAP: f32 = 6.0;
+const BAR_BTN_PAD_PRIMARY: f32 = 12.0;
+const BAR_BTN_PAD_GHOST: f32 = 11.0;
+const BAR_GROUP_GAP: f32 = 6.0;
+const BAR_DIVIDER_W: f32 = 1.0;
+const BAR_SECONDARY_GAP: f32 = 2.0;
 /// 「已复制」提示的保留时长。
 const COPIED_FEEDBACK: Duration = Duration::from_millis(1600);
 /// 浮窗相对鼠标松开点的偏移（逻辑点）。
@@ -349,83 +352,294 @@ pub fn draw(ui: &mut Ui, shared: &Arc<Mutex<Popup>>) {
     }
 }
 
+/// 两个颜色之间做线性混合（用于悬停渐变动画）。
+fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let lerp = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
+    Color32::from_rgba_unmultiplied(
+        lerp(a.r(), b.r()),
+        lerp(a.g(), b.g()),
+        lerp(a.b(), b.b()),
+        lerp(a.a(), b.a()),
+    )
+}
+
+/// 工具条按钮上的小图标。
+#[derive(Clone, Copy)]
+enum BarIcon {
+    /// 翻译：一对反向水平箭头（与主界面品牌标记、交换按钮一致）
+    Translate,
+    /// 在主窗口打开：开口盒子 + 向上箭头
+    Open,
+    Copy,
+    Check,
+}
+
+/// 绘制小图标。`bg` 用于遮盖重叠图形（复制图标的前后两张纸）。
+fn paint_bar_icon(painter: &Painter, center: Pos2, icon: BarIcon, color: Color32, bg: Color32) {
+    match icon {
+        BarIcon::Translate => {
+            let half = 6.0;
+            let head = 3.4;
+            let head_y = 3.0;
+            let top = center.y - 2.6;
+            let bottom = center.y + 2.6;
+            let stroke = Stroke::new(1.6, color);
+            painter.line_segment(
+                [pos2(center.x - half, top), pos2(center.x + half, top)],
+                stroke,
+            );
+            painter.add(Shape::line(
+                vec![
+                    pos2(center.x + half - head, top - head_y),
+                    pos2(center.x + half, top),
+                    pos2(center.x + half - head, top + head_y),
+                ],
+                stroke,
+            ));
+            painter.line_segment(
+                [pos2(center.x + half, bottom), pos2(center.x - half, bottom)],
+                stroke,
+            );
+            painter.add(Shape::line(
+                vec![
+                    pos2(center.x - half + head, bottom - head_y),
+                    pos2(center.x - half, bottom),
+                    pos2(center.x - half + head, bottom + head_y),
+                ],
+                stroke,
+            ));
+        }
+        BarIcon::Open => {
+            let stroke = Stroke::new(1.4, color);
+            // 上方开口的盒子 + 指向上方的箭头
+            painter.add(Shape::line(
+                vec![
+                    pos2(center.x - 5.0, center.y - 0.8),
+                    pos2(center.x - 5.0, center.y + 3.0),
+                    pos2(center.x - 3.2, center.y + 4.8),
+                    pos2(center.x + 3.2, center.y + 4.8),
+                    pos2(center.x + 5.0, center.y + 3.0),
+                    pos2(center.x + 5.0, center.y - 0.8),
+                ],
+                stroke,
+            ));
+            painter.line_segment(
+                [
+                    pos2(center.x, center.y + 1.4),
+                    pos2(center.x, center.y - 5.6),
+                ],
+                stroke,
+            );
+            painter.add(Shape::line(
+                vec![
+                    pos2(center.x - 2.9, center.y - 2.7),
+                    pos2(center.x, center.y - 5.6),
+                    pos2(center.x + 2.9, center.y - 2.7),
+                ],
+                stroke,
+            ));
+        }
+        BarIcon::Copy => {
+            let back = Rect::from_min_size(pos2(center.x - 5.5, center.y - 5.5), vec2(8.0, 9.5));
+            let front = Rect::from_min_size(pos2(center.x - 2.5, center.y - 2.0), vec2(8.0, 9.5));
+            painter.rect_stroke(back, 2.0, Stroke::new(1.3, color), StrokeKind::Inside);
+            painter.rect_filled(front, 2.0, bg);
+            painter.rect_stroke(front, 2.0, Stroke::new(1.3, color), StrokeKind::Inside);
+        }
+        BarIcon::Check => {
+            painter.add(Shape::line(
+                vec![
+                    pos2(center.x - 5.0, center.y + 0.5),
+                    pos2(center.x - 1.5, center.y + 4.0),
+                    pos2(center.x + 5.5, center.y - 4.5),
+                ],
+                Stroke::new(1.8, color),
+            ));
+        }
+    }
+}
+
+/// 在按钮矩形内居中绘制「图标 + 文字」。
+fn paint_bar_button_content(
+    painter: &Painter,
+    rect: Rect,
+    label: &str,
+    icon: BarIcon,
+    fg: Color32,
+    bg: Color32,
+) {
+    let galley = painter.layout_no_wrap(label.to_owned(), bold_font(13.0), fg);
+    let total = BAR_ICON + BAR_ICON_GAP + galley.size().x;
+    let start = rect.center().x - total * 0.5;
+    paint_bar_icon(
+        painter,
+        pos2(start + BAR_ICON * 0.5, rect.center().y),
+        icon,
+        fg,
+        bg,
+    );
+    painter.galley(
+        pos2(
+            start + BAR_ICON + BAR_ICON_GAP,
+            rect.center().y - galley.size().y * 0.5,
+        ),
+        galley,
+        fg,
+    );
+}
+
+/// 工具条按钮样式。
+#[derive(Clone, Copy)]
+enum BarButtonStyle {
+    /// 强调色主按钮（翻译），带轻微投影
+    Primary,
+    /// 透明的次级按钮，悬停才渐显底色
+    Ghost,
+    /// 操作完成后的状态色（已复制）
+    Done,
+}
+
+/// 绘制工具条按钮并返回响应。
+fn bar_button(
+    ui: &Ui,
+    rect: Rect,
+    id_salt: &str,
+    label: &str,
+    icon: BarIcon,
+    style: BarButtonStyle,
+    p: &Palette,
+) -> Response {
+    let response = ui
+        .interact(
+            rect,
+            ui.make_persistent_id(("bar_button", id_salt)),
+            Sense::click(),
+        )
+        .on_hover_cursor(CursorIcon::PointingHand);
+    let hovered = response.hovered();
+    let pressed = response.is_pointer_button_down_on();
+    let t = ui.ctx().animate_bool_with_time(response.id, hovered, 0.12);
+    let painter = ui.painter();
+    let radius = BAR_BTN_RADIUS;
+
+    match style {
+        BarButtonStyle::Primary => {
+            let bg = if pressed {
+                p.accent_press
+            } else {
+                mix(p.accent, p.accent_hover, t)
+            };
+            let shadow = Shadow {
+                offset: [0, 3],
+                blur: if hovered { 10 } else { 7 },
+                spread: 0,
+                color: p.accent_shadow,
+            };
+            painter.add(shadow.as_shape(rect, radius));
+            painter.rect_filled(rect, radius, bg);
+            paint_bar_button_content(painter, rect, label, icon, p.on_accent, bg);
+        }
+        BarButtonStyle::Ghost | BarButtonStyle::Done => {
+            let bg = if pressed {
+                p.surface_hover
+            } else {
+                mix(p.surface, p.surface_hover, t)
+            };
+            painter.rect_filled(rect, radius, bg);
+            let fg = match style {
+                BarButtonStyle::Done => p.success,
+                _ => mix(p.ink_soft, p.ink, t),
+            };
+            paint_bar_button_content(painter, rect, label, icon, fg, bg);
+        }
+    }
+    response
+}
+
 /// 阶段一：划选后弹出的工具条。
+///
+/// 左侧是强调色主按钮「翻译」，中间用细竖线分隔，右侧是悬停才显底的次级操作
+/// 「在主窗口打开 / 复制」。按钮宽度按实际字宽计算并整体居中。
 fn draw_bar(ui: &mut Ui, ctx: &egui::Context, popup: &mut Popup, p: &Palette) {
     let full = ui.max_rect();
-    let top = full.top() + (full.height() - BAR_BTN_H) * 0.5;
+    let painter = ui.painter().clone();
+    let cy = full.center().y;
+    let font = bold_font(13.0);
+    let text_w = |s: &str| {
+        painter
+            .layout_no_wrap(s.to_owned(), font.clone(), Color32::WHITE)
+            .size()
+            .x
+    };
 
-    let translate_rect = Rect::from_min_size(
-        pos2(full.left() + BAR_PAD_X, top),
-        vec2(BAR_TRANSLATE_W, BAR_BTN_H),
-    );
-    let open_rect = Rect::from_min_size(
-        pos2(translate_rect.right() + BAR_GAP, top),
-        vec2(BAR_OPEN_W, BAR_BTN_H),
-    );
+    // 按实际字宽计算按钮宽度；复制按钮按「已复制」预留，切换状态时宽度不变
+    let translate_w = BAR_BTN_PAD_PRIMARY * 2.0 + BAR_ICON + BAR_ICON_GAP + text_w("翻译");
+    let open_w = BAR_BTN_PAD_GHOST * 2.0 + BAR_ICON + BAR_ICON_GAP + text_w("在主窗口打开");
+    let copy_label_w = text_w("已复制").max(text_w("复制"));
+    let copy_w = BAR_BTN_PAD_GHOST * 2.0 + BAR_ICON + BAR_ICON_GAP + copy_label_w;
+
+    let group = BAR_GROUP_GAP + BAR_DIVIDER_W + BAR_GROUP_GAP;
+    let content_w = translate_w + group + open_w + BAR_SECONDARY_GAP + copy_w;
+    let left = (full.center().x - content_w * 0.5).max(full.left() + 4.0);
+    let top = cy - BAR_BTN_H * 0.5;
+
+    let translate_rect = Rect::from_min_size(pos2(left, top), vec2(translate_w, BAR_BTN_H));
+    let divider_x = translate_rect.right() + BAR_GROUP_GAP + BAR_DIVIDER_W * 0.5;
+    let open_left = translate_rect.right() + group;
+    let open_rect = Rect::from_min_size(pos2(open_left, top), vec2(open_w, BAR_BTN_H));
     let copy_rect = Rect::from_min_size(
-        pos2(open_rect.right() + BAR_GAP, top),
-        vec2(BAR_COPY_W, BAR_BTN_H),
+        pos2(open_rect.right() + BAR_SECONDARY_GAP, top),
+        vec2(copy_w, BAR_BTN_H),
     );
 
-    let copied = popup
-        .copied_until
-        .is_some_and(|until| Instant::now() < until);
+    // 主按钮与次级组之间的细分割线
+    painter.line_segment(
+        [pos2(divider_x, cy - 8.0), pos2(divider_x, cy + 8.0)],
+        Stroke::new(1.0, p.border),
+    );
 
-    // 翻译（强调色主按钮）
-    let translate_btn = Button::new(
-        RichText::new("翻译")
-            .font(bold_font(12.5))
-            .color(p.on_accent),
+    if bar_button(
+        ui,
+        translate_rect,
+        "translate",
+        "翻译",
+        BarIcon::Translate,
+        BarButtonStyle::Primary,
+        p,
     )
-    .fill(p.accent)
-    .stroke(Stroke::NONE)
-    .corner_radius(CornerRadius::same(8));
-    if ui
-        .put(translate_rect, translate_btn)
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text("翻译选中的文字")
-        .clicked()
+    .on_hover_text("翻译选中的文字")
+    .clicked()
     {
-        // 展开为翻译卡片并通知 App 发起翻译（失败重试后状态由 App 置为 Pending）
+        // 展开为翻译卡片并通知 App 发起翻译
         popup.stage = Stage::Card;
         request(popup, ctx, Action::Translate);
     }
 
-    // 在主窗口打开
-    let open_btn = Button::new(
-        RichText::new("在主窗口打开")
-            .font(bold_font(12.5))
-            .color(p.ink),
+    if bar_button(
+        ui,
+        open_rect,
+        "open",
+        "在主窗口打开",
+        BarIcon::Open,
+        BarButtonStyle::Ghost,
+        p,
     )
-    .fill(p.surface_alt)
-    .stroke(Stroke::NONE)
-    .corner_radius(CornerRadius::same(8));
-    if ui
-        .put(open_rect, open_btn)
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text("在主窗口打开并翻译")
-        .clicked()
+    .on_hover_text("在主窗口打开并翻译")
+    .clicked()
     {
         request(popup, ctx, Action::OpenInMain);
     }
 
-    // 复制选中文字
-    let (copy_label, copy_fill, copy_fg) = if copied {
-        ("已复制", p.success, p.on_accent)
+    let copied = popup
+        .copied_until
+        .is_some_and(|until| Instant::now() < until);
+    let (copy_label, copy_icon, copy_style) = if copied {
+        ("已复制", BarIcon::Check, BarButtonStyle::Done)
     } else {
-        ("复制", p.surface_alt, p.ink)
+        ("复制", BarIcon::Copy, BarButtonStyle::Ghost)
     };
-    let copy_btn = Button::new(
-        RichText::new(copy_label)
-            .font(bold_font(12.5))
-            .color(copy_fg),
-    )
-    .fill(copy_fill)
-    .stroke(Stroke::NONE)
-    .corner_radius(CornerRadius::same(8));
-    if ui
-        .put(copy_rect, copy_btn)
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
+    if bar_button(ui, copy_rect, "copy", copy_label, copy_icon, copy_style, p)
         .on_hover_text("复制选中的文字")
         .clicked()
     {
@@ -702,14 +916,25 @@ mod tests {
     }
 
     #[test]
-    fn bar_layout_fits_exactly_inside_bar_size() {
-        let used = BAR_PAD_X * 2.0 + BAR_TRANSLATE_W + BAR_OPEN_W + BAR_COPY_W + BAR_GAP * 2.0;
+    fn bar_has_vertical_breathing_room() {
+        let margin = (BAR_SIZE.y - BAR_BTN_H) * 0.5;
         assert!(
-            (used - BAR_SIZE.x).abs() < 0.001,
-            "工具条按钮总宽与 BAR_SIZE 不一致，需要同步调整常量"
+            (4.0..=10.0).contains(&margin),
+            "工具条按钮上下应留出适中的边距，当前为 {margin}"
         );
-        let height_fits = BAR_BTN_H <= BAR_SIZE.y;
-        assert!(height_fits, "工具条按钮高度不能超过 BAR_SIZE.y");
+    }
+
+    #[test]
+    fn mix_interpolates_colors() {
+        let a = Color32::from_rgb(0, 0, 0);
+        let b = Color32::from_rgb(100, 200, 50);
+        assert_eq!(mix(a, b, 0.0), a);
+        assert_eq!(mix(a, b, 1.0), b);
+        let mid = mix(a, b, 0.5);
+        assert_eq!((mid.r(), mid.g(), mid.b()), (50, 100, 25));
+        // 越界值被夹紧
+        assert_eq!(mix(a, b, -1.0), a);
+        assert_eq!(mix(a, b, 2.0), b);
     }
 
     #[test]
