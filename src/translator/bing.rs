@@ -1,4 +1,4 @@
-//! Bing 翻译网页版免登录端点（`www.bing.com/ttranslatev3`）。
+//! Bing 翻译网页版免登录端点（`/translator` 页面同源的 `/ttranslatev3`）。
 //!
 //! 页面把短期鉴权参数直接嵌在 HTML 里：
 //! - `params_AbusePreventionHelper = [<key>,"<token>",<ttl_ms>]`
@@ -19,7 +19,7 @@ use crate::translator::{
 };
 
 const TRANSLATOR_PAGE: &str = "https://www.bing.com/translator";
-const TRANSLATE_ENDPOINT: &str = "https://www.bing.com/ttranslatev3";
+const TRANSLATE_PATH: &str = "/ttranslatev3";
 const DEFAULT_IID: &str = "translator.5023";
 /// Bing 端点的自动检测源语言写法。
 const AUTO_SOURCE: &str = "auto-detect";
@@ -81,6 +81,17 @@ fn parse_iid(html: &str) -> Option<String> {
     Some(rest[..end].to_owned())
 }
 
+/// 由 `/translator` 页面的最终地址推导翻译端点与站点源。
+///
+/// Bing 会按地区/网络重定向入口页，方向不固定（国内常见 `www` → `cn`，
+/// 境外也可能出现反向或其它地区域名）。页面下发的 token/IG 与最终落地的主机绑定：
+/// 页面 JS 用相对路径 `/ttranslatev3` 请求，向其它主机提交会得到 200 空响应。
+/// 因此这里只依赖跟随重定向后的最终 URL，不写死任何主机。
+fn endpoint_from_page_url(page_url: &reqwest::Url) -> (String, String) {
+    let origin = page_url.origin().ascii_serialization();
+    (format!("{origin}{TRANSLATE_PATH}"), origin)
+}
+
 /// 一次从页面抓取到的鉴权参数。
 #[derive(Debug, Clone)]
 struct BingAuth {
@@ -88,6 +99,10 @@ struct BingAuth {
     token: String,
     ig: String,
     iid: String,
+    /// 翻译端点（与页面最终地址同源），如 `https://cn.bing.com/ttranslatev3`。
+    endpoint: String,
+    /// 页面最终地址的源，如 `https://cn.bing.com`，用于 `Referer` / `Origin`。
+    origin: String,
     expires_at: Instant,
 }
 
@@ -143,6 +158,8 @@ impl BingTranslator {
             .header("Accept-Language", "zh-CN,zh;q=0.9")
             .send()
             .await?;
+        // 跟随重定向后取最终页面地址（如 cn.bing.com），后续端点必须与其同源
+        let page_url = resp.url().clone();
         let html = read_ok_body(resp).await?;
 
         let (key, token, ttl) = parse_abuse_helper(&html).ok_or_else(|| {
@@ -151,6 +168,7 @@ impl BingTranslator {
         let ig = parse_ig(&html)
             .ok_or_else(|| TranslateError::invalid_response("Bing 页面缺少 _G.IG", ""))?;
         let iid = parse_iid(&html).unwrap_or_else(|| DEFAULT_IID.to_owned());
+        let (endpoint, origin) = endpoint_from_page_url(&page_url);
 
         // 留出 2 分钟余量，避免临界过期
         let ttl = ttl.saturating_sub(Duration::from_secs(120));
@@ -159,6 +177,8 @@ impl BingTranslator {
             token,
             ig,
             iid,
+            endpoint,
+            origin,
             expires_at: Instant::now() + ttl,
         };
         if let Ok(mut guard) = self.auth.lock() {
@@ -182,14 +202,15 @@ impl BingTranslator {
         to: &str,
     ) -> Result<String, TranslateError> {
         let url = format!(
-            "{TRANSLATE_ENDPOINT}?isVertical=1&&IG={}&IID={}&SFX=2",
-            auth.ig, auth.iid
+            "{}?isVertical=1&&IG={}&IID={}&SFX=2",
+            auth.endpoint, auth.ig, auth.iid
         );
+        let referer = format!("{}/translator", auth.origin);
         let resp = self
             .client
             .post(url)
-            .header("Referer", "https://www.bing.com/translator")
-            .header("Origin", "https://www.bing.com")
+            .header("Referer", referer)
+            .header("Origin", auth.origin.as_str())
             .header("Accept-Language", "zh-CN,zh;q=0.9")
             .header("Accept", "*/*")
             .form(&[
@@ -319,6 +340,18 @@ mod tests {
             source_code("bing-web", Some(Lang::En), AUTO_SOURCE, api_code).unwrap(),
             "en"
         );
+    }
+
+    #[test]
+    fn endpoint_follows_redirected_page_origin() {
+        // 无论最终落在哪个主机（www、cn 或其它地区域名），端点与 Origin 都与其同源
+        for host in ["www.bing.com", "cn.bing.com", "jp.bing.com"] {
+            let url: reqwest::Url =
+                format!("https://{host}/translator?mkt=zh-CN").parse().unwrap();
+            let (endpoint, origin) = endpoint_from_page_url(&url);
+            assert_eq!(endpoint, format!("https://{host}/ttranslatev3"));
+            assert_eq!(origin, format!("https://{host}"));
+        }
     }
 
     #[tokio::test]

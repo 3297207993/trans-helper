@@ -160,6 +160,16 @@ async fn bing_translates_via_trait() {
         en.to_lowercase().contains("hello"),
         "Bing 自动检测结果不符合预期: {en:?}"
     );
+
+    // 自动检测 → 中文简体（页面可能重定向到 cn.bing.com，端点需与之一致）
+    let auto_zh = engine
+        .translate("hello world", None, Lang::ZhHans)
+        .await
+        .expect("Bing 自动检测译中失败");
+    assert!(
+        auto_zh.contains("你好"),
+        "Bing 自动检测译中结果不符合预期: {auto_zh:?}"
+    );
 }
 
 #[tokio::test]
