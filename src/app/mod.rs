@@ -1,5 +1,6 @@
 //! trans-helper 桌面端：一个基于 egui 的翻译界面。
 mod theme;
+mod tray;
 mod widgets;
 
 use std::sync::{Arc, mpsc};
@@ -9,6 +10,7 @@ use eframe::egui::{self, Align, FontId, Layout, Rect, pos2, vec2};
 use trans_helper::{Engine, Lang, Translator};
 
 use self::theme::Palette;
+use self::tray::{Tray, TrayAction};
 use self::widgets::{CardAction, ChipIcon, ChipVariant, Placeholder, Tone};
 
 const TITLE: &str = "trans-helper";
@@ -52,6 +54,12 @@ struct App {
     dark: bool,
     /// 「已复制」提示的截止时间。
     copied_until: Option<Instant>,
+    /// 系统托盘；系统不支持或创建失败时为 None，此时关闭窗口直接退出。
+    tray: Option<Tray>,
+    /// 主窗口当前是否可见（隐藏到托盘后为 false）。
+    window_visible: bool,
+    /// 是否正在真正退出（由托盘「退出」置位，之后的关闭请求不再拦截）。
+    quitting: bool,
 }
 
 impl App {
@@ -66,6 +74,14 @@ impl App {
         theme::apply_theme(&cc.egui_ctx, dark);
 
         let engine = Engine::Google;
+        // 托盘创建在主线程（事件循环所在线程）上；失败时降级为普通窗口
+        let tray = match Tray::new(&cc.egui_ctx) {
+            Ok(tray) => Some(tray),
+            Err(err) => {
+                eprintln!("{err}，关闭窗口将直接退出");
+                None
+            }
+        };
         Self {
             engine,
             translator: engine.create(),
@@ -78,6 +94,9 @@ impl App {
             pending: None,
             dark,
             copied_until: None,
+            tray,
+            window_visible: true,
+            quitting: false,
         }
     }
 
@@ -191,6 +210,62 @@ impl App {
         self.output.clear();
         self.status = Status::Idle;
         self.copied_until = None;
+    }
+
+    // -----------------------------------------------------------------------
+    // 托盘与窗口显隐
+    // -----------------------------------------------------------------------
+
+    /// 显示并置前主窗口（若被最小化则一并恢复）。
+    fn show_window(&mut self, ctx: &egui::Context) {
+        self.window_visible = true;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        ctx.request_repaint();
+    }
+
+    /// 把主窗口隐藏到托盘。
+    fn hide_window(&mut self, ctx: &egui::Context) {
+        self.window_visible = false;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+    }
+
+    /// 左键单击托盘图标：窗口可见且未最小化时隐藏，否则恢复显示。
+    fn toggle_window(&mut self, ctx: &egui::Context) {
+        let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        if self.window_visible && !minimized {
+            self.hide_window(ctx);
+        } else {
+            self.show_window(ctx);
+        }
+    }
+
+    /// 收取托盘动作；在 `logic` 中调用，窗口隐藏时也能响应。
+    fn poll_tray(&mut self, ctx: &egui::Context) {
+        let Some(tray) = &self.tray else { return };
+        for action in tray.poll() {
+            match action {
+                TrayAction::ToggleWindow => self.toggle_window(ctx),
+                TrayAction::ShowWindow => self.show_window(ctx),
+                TrayAction::Quit => {
+                    self.quitting = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    ctx.request_repaint();
+                }
+            }
+        }
+    }
+
+    /// 点关闭按钮时隐藏到托盘；托盘不可用或正在退出时放行。
+    fn handle_close_request(&mut self, ctx: &egui::Context) {
+        if self.quitting || self.tray.is_none() {
+            return;
+        }
+        if ctx.input(|i| i.viewport().close_requested()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.hide_window(ctx);
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -480,8 +555,14 @@ impl App {
 }
 
 impl eframe::App for App {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    /// 每帧必跑的逻辑：窗口隐藏到托盘时 `ui` 不会被调用，但 `logic` 仍会执行。
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_translation();
+        self.poll_tray(ctx);
+        self.handle_close_request(ctx);
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         let p = self.palette();
 
