@@ -1,5 +1,7 @@
 # trans-helper
 
+简体中文 | [English](README.en.md)
+
 一个轻量、跨平台的桌面翻译工具：**多引擎自由切换、免登录零凭证、支持划词翻译与系统托盘**。使用 Rust 与 egui/eframe 构建，界面组件均为自绘，支持 Windows、macOS 与 Linux。
 
 > **免责声明**：本项目仅供学习与技术交流使用，请勿用于任何商业或非法用途。
