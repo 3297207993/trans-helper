@@ -1,4 +1,6 @@
 //! trans-helper 桌面端：一个基于 egui 的翻译界面。
+mod popup;
+mod selection;
 mod theme;
 mod tray;
 mod widgets;
@@ -9,6 +11,8 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, Align, FontId, Layout, Rect, pos2, vec2};
 use trans_helper::{Engine, Lang, Translator};
 
+use self::popup::PopupHandle;
+use self::selection::{DragSelect, SelectionListener};
 use self::theme::Palette;
 use self::tray::{Tray, TrayAction};
 use self::widgets::{CardAction, ChipIcon, ChipVariant, Placeholder, Tone};
@@ -39,6 +43,11 @@ enum Status {
     Failed(String),
 }
 
+/// 后台取词结果：(代数, 松开位置, 取到的原文)。
+type CaptureResult = (u64, DragSelect, Result<String, String>);
+/// 后台翻译浮窗原文的结果：(代数, 译文)。
+type PopupResult = (u64, Result<String, String>);
+
 struct App {
     engine: Engine,
     translator: Arc<dyn Translator>,
@@ -60,6 +69,18 @@ struct App {
     window_visible: bool,
     /// 是否正在真正退出（由托盘「退出」置位，之后的关闭请求不再拦截）。
     quitting: bool,
+    /// 全局划词监听；创建失败时为 None（划词翻译不可用，其余功能不受影响）。
+    selection: Option<SelectionListener>,
+    /// 是否启用划词翻译（托盘菜单可切换）。
+    selection_enabled: bool,
+    /// 等待后台取词结果的通道。
+    capture_pending: Option<mpsc::Receiver<CaptureResult>>,
+    /// 当前打开的划词浮窗。
+    popup: Option<PopupHandle>,
+    /// 等待浮窗翻译结果的通道。
+    popup_pending: Option<mpsc::Receiver<PopupResult>>,
+    /// 划词代数：每次新的取词或关闭浮窗都递增，用于丢弃过期的后台结果。
+    selection_gen: u64,
 }
 
 impl App {
@@ -82,6 +103,13 @@ impl App {
                 None
             }
         };
+        let selection = match SelectionListener::new(&cc.egui_ctx) {
+            Ok(listener) => Some(listener),
+            Err(err) => {
+                eprintln!("{err}，划词翻译不可用");
+                None
+            }
+        };
         Self {
             engine,
             translator: engine.create(),
@@ -97,6 +125,12 @@ impl App {
             tray,
             window_visible: true,
             quitting: false,
+            selection,
+            selection_enabled: true,
+            capture_pending: None,
+            popup: None,
+            popup_pending: None,
+            selection_gen: 0,
         }
     }
 
@@ -148,8 +182,8 @@ impl App {
                 .await
                 .map_err(|e| e.to_string());
             let _ = tx.send(result);
-            // 唤醒界面线程去读取结果
-            ctx.request_repaint();
+            // 唤醒主视口的界面线程去读取结果（多视口下 request_repaint 只作用于最后一个视口）
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
         });
 
         self.pending = Some(rx);
@@ -248,12 +282,248 @@ impl App {
             match action {
                 TrayAction::ToggleWindow => self.toggle_window(ctx),
                 TrayAction::ShowWindow => self.show_window(ctx),
+                TrayAction::SetSelection(enabled) => {
+                    self.selection_enabled = enabled;
+                    if !enabled {
+                        self.close_popup(ctx);
+                    }
+                }
                 TrayAction::Quit => {
+                    self.close_popup(ctx);
                     self.quitting = true;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     ctx.request_repaint();
                 }
             }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // 划词翻译
+    // -----------------------------------------------------------------------
+
+    /// 收取划选事件并发起后台取词。
+    fn poll_selection(&mut self, ctx: &egui::Context) {
+        let Some(listener) = &self.selection else {
+            return;
+        };
+        let selections = listener.poll();
+        for sel in selections {
+            if !self.selection_enabled || self.is_own_point(ctx, sel) {
+                continue;
+            }
+            self.start_capture(ctx, sel);
+        }
+    }
+
+    /// 松开位置是否位于本应用自己的窗口内（在主窗口或浮窗里选字不应再次触发划词）。
+    fn is_own_point(&self, ctx: &egui::Context, sel: DragSelect) -> bool {
+        if cfg!(windows) {
+            return selection::is_own_window_at(sel.x, sel.y);
+        }
+        // 其他平台没有查询窗口所属进程的简单办法，用已知窗口矩形近似
+        let point = popup::screen_to_logical(ctx, sel.x, sel.y);
+        if let Some(popup) = &self.popup
+            && popup.rect().contains(point)
+        {
+            return true;
+        }
+        if self.window_visible
+            && let Some(rect) = ctx.input(|i| i.viewport().outer_rect)
+            && rect.contains(point)
+        {
+            return true;
+        }
+        false
+    }
+
+    /// 在后台调用 `get-selected-text` 取词（阻塞调用，放到阻塞线程池）。
+    fn start_capture(&mut self, ctx: &egui::Context, sel: DragSelect) {
+        self.selection_gen = self.selection_gen.wrapping_add(1);
+        let generation = self.selection_gen;
+        let (tx, rx) = mpsc::channel();
+        let ctx = ctx.clone();
+        self.runtime.spawn_blocking(move || {
+            let result = get_selected_text::get_selected_text().map_err(|e| e.to_string());
+            let _ = tx.send((generation, sel, result));
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
+        });
+        self.capture_pending = Some(rx);
+    }
+
+    /// 收取后台取词结果；拿到有效文本后弹出工具条（此时还不发起翻译）。
+    fn poll_capture(&mut self, ctx: &egui::Context) {
+        let Some(rx) = &self.capture_pending else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok((generation, sel, result)) => {
+                self.capture_pending = None;
+                if generation != self.selection_gen || !self.selection_enabled {
+                    return;
+                }
+                match result {
+                    Ok(raw) => {
+                        let Some(text) = selection::sanitize_selection(&raw) else {
+                            return;
+                        };
+                        self.open_popup(ctx, sel, text);
+                    }
+                    Err(err) => eprintln!("划词取词失败：{err}"),
+                }
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+            Err(mpsc::TryRecvError::Disconnected) => self.capture_pending = None,
+        }
+    }
+
+    /// 在光标旁弹出划词工具条（翻译 / 在主窗口打开 / 复制）。工具条在取词完成后才出现，
+    /// 不会在模拟 Ctrl+C 之前抢走焦点；点击「翻译」后才发起翻译并展开卡片。
+    fn open_popup(&mut self, ctx: &egui::Context, sel: DragSelect, text: String) {
+        let target =
+            popup::target_for_selection(&text, self.target, self.translator.supported_languages());
+        let (bar_anchor, card_anchor) = popup::anchors_near_cursor(ctx, sel.x, sel.y);
+        let generation = self.selection_gen;
+        self.popup = Some(PopupHandle::new(
+            self.dark,
+            text,
+            target,
+            bar_anchor,
+            card_anchor,
+            generation,
+        ));
+        ctx.request_repaint_of(popup::viewport_id());
+        ctx.request_repaint_of(egui::ViewportId::ROOT);
+    }
+
+    /// 在后台翻译浮窗原文，结果通过通道送回 `App::logic`。
+    fn request_popup_translate(&mut self, ctx: &egui::Context, text: String, target: Lang) {
+        let Some(generation) = self.popup.as_ref().map(|popup| popup.generation) else {
+            return;
+        };
+        let translator = Arc::clone(&self.translator);
+        let (tx, rx) = mpsc::channel();
+        let ctx = ctx.clone();
+        self.runtime.spawn(async move {
+            let result = translator
+                .translate(&text, None, target)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send((generation, result));
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
+        });
+        self.popup_pending = Some(rx);
+    }
+
+    /// 收取浮窗翻译结果并更新浮窗状态。
+    fn poll_popup_translation(&mut self, ctx: &egui::Context) {
+        let Some(rx) = &self.popup_pending else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok((generation, result)) => {
+                self.popup_pending = None;
+                let Some(popup) = &self.popup else { return };
+                // 浮窗已被新一次划词替换或已关闭时，丢弃过期结果
+                if popup.generation != generation {
+                    return;
+                }
+                popup.lock().state = match result {
+                    Ok(translated) => popup::State::Done(translated),
+                    Err(err) => popup::State::Failed(err),
+                };
+                ctx.request_repaint_of(popup::viewport_id());
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+            Err(mpsc::TryRecvError::Disconnected) => self.popup_pending = None,
+        }
+    }
+
+    /// 处理浮窗回调产生的动作：关闭、开始翻译、重试、在主窗口打开。
+    fn poll_popup(&mut self, ctx: &egui::Context) {
+        let Some(action) = self
+            .popup
+            .as_ref()
+            .and_then(|popup| popup.lock().action.take())
+        else {
+            return;
+        };
+        match action {
+            popup::Action::Close => self.close_popup(ctx),
+            popup::Action::Translate => {
+                let request = self.popup.as_ref().map(|popup| {
+                    let mut view = popup.lock();
+                    view.state = popup::State::Pending;
+                    view.copied_until = None;
+                    (view.source.clone(), view.target)
+                });
+                if let Some((source, target)) = request {
+                    ctx.request_repaint_of(popup::viewport_id());
+                    self.request_popup_translate(ctx, source, target);
+                }
+            }
+            popup::Action::Retry => {
+                let pending = self.popup.as_ref().and_then(|popup| {
+                    let mut view = popup.lock();
+                    if matches!(view.state, popup::State::Pending) {
+                        return None;
+                    }
+                    view.state = popup::State::Pending;
+                    Some((view.source.clone(), view.target))
+                });
+                if let Some((source, target)) = pending {
+                    ctx.request_repaint_of(popup::viewport_id());
+                    self.request_popup_translate(ctx, source, target);
+                }
+            }
+            popup::Action::OpenInMain => {
+                let Some((source, target)) = self.popup.as_ref().map(|popup| {
+                    let view = popup.lock();
+                    (view.source.clone(), view.target)
+                }) else {
+                    return;
+                };
+                self.close_popup(ctx);
+                self.open_in_main(ctx, source, target);
+            }
+        }
+    }
+
+    /// 关闭浮窗。
+    ///
+    /// 只丢弃浮窗自己的翻译结果；仍在进行的取词属于用户刚做的下一次划选，
+    /// 不能在这里清掉。过期的浮窗翻译结果会在 `poll_popup_translation` 里按代数丢弃。
+    fn close_popup(&mut self, ctx: &egui::Context) {
+        if self.popup.take().is_some() {
+            self.popup_pending = None;
+            ctx.send_viewport_cmd_to(popup::viewport_id(), egui::ViewportCommand::Close);
+        }
+    }
+
+    /// 把浮窗里的原文放进主窗口继续翻译，并置前主窗口。
+    fn open_in_main(&mut self, ctx: &egui::Context, text: String, target: Lang) {
+        self.input = text;
+        self.source = None;
+        self.target = target;
+        self.output.clear();
+        self.pending = None;
+        self.status = Status::Idle;
+        self.copied_until = None;
+        self.show_window(ctx);
+        self.request_translate(ctx);
+        ctx.request_repaint();
+    }
+
+    /// 在当前（根）视口的 pass 中声明浮窗视口。必须放在 `logic` 里而不是 `ui` 里：
+    /// 主窗口隐藏到托盘时 `ui` 不会被调用，但划词浮窗仍需显示。
+    fn show_popup(&self, ctx: &egui::Context) {
+        if let Some(popup) = &self.popup {
+            let view = Arc::clone(&popup.view);
+            ctx.show_viewport_deferred(
+                popup::viewport_id(),
+                popup.viewport_builder(),
+                move |ui, _class| popup::draw(ui, &view),
+            );
         }
     }
 
@@ -559,7 +829,12 @@ impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_translation();
         self.poll_tray(ctx);
+        self.poll_selection(ctx);
+        self.poll_capture(ctx);
+        self.poll_popup(ctx);
+        self.poll_popup_translation(ctx);
         self.handle_close_request(ctx);
+        self.show_popup(ctx);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -600,6 +875,10 @@ impl eframe::App for App {
         if header_action.toggle_theme {
             self.dark = !self.dark;
             theme::apply_theme(&ctx, self.dark);
+            if let Some(popup) = &self.popup {
+                popup.lock().dark = self.dark;
+                ctx.request_repaint_of(popup::viewport_id());
+            }
             ctx.request_repaint();
             return;
         }
