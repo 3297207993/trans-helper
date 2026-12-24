@@ -18,7 +18,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
 use crate::lang::Lang;
-use crate::translator::{TranslateError, Translator, new_uuid, read_ok_body};
+use crate::translator::{TranslateError, Translator, new_uuid, read_json};
 
 const ENDPOINT: &str = "https://oneshot-free.www.deepl.com/v1/translate";
 const APP_VERSION: &str = "26.52";
@@ -221,10 +221,7 @@ impl Translator for DeepLOneshot {
             .json(&request)
             .send()
             .await?;
-        let body = read_ok_body(resp).await?;
-        let parsed: TranslateResponse = serde_json::from_str(&body).map_err(|e| {
-            TranslateError::invalid_response(format!("DeepL 响应不是合法 JSON: {e}"), body.clone())
-        })?;
+        let (parsed, body): (TranslateResponse, String) = read_json(resp, "DeepL ").await?;
         let mut out = String::new();
         for translation in parsed.translations {
             out.push_str(&translation.text);

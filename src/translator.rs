@@ -6,8 +6,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use reqwest::StatusCode;
+use serde::de::DeserializeOwned;
 
 use crate::lang::Lang;
+
+/// 常规桌面浏览器 UA，供需要模拟浏览器指纹的端点共用。
+pub(crate) const BROWSER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
 
 /// 翻译失败的统一错误类型。
 #[derive(Debug)]
@@ -89,6 +93,46 @@ pub(crate) async fn read_ok_body(resp: reqwest::Response) -> Result<String, Tran
         return Err(TranslateError::HttpStatus { status, body });
     }
     Ok(body)
+}
+
+/// 读取并解析 JSON 响应体；非 2xx 状态码转为 [`TranslateError::HttpStatus`]，
+/// 解析失败时在错误信息前加 `label` 便于定位端点。
+///
+/// 同时返回原始响应文本，供调用方在后续校验失败时拼装错误信息。
+pub(crate) async fn read_json<T: DeserializeOwned>(
+    resp: reqwest::Response,
+    label: &str,
+) -> Result<(T, String), TranslateError> {
+    let body = read_ok_body(resp).await?;
+    let parsed = serde_json::from_str(&body).map_err(|e| {
+        TranslateError::invalid_response(format!("{label}响应不是合法 JSON: {e}"), body.clone())
+    })?;
+    Ok((parsed, body))
+}
+
+/// 把可选的源语言换算为端点使用的代码；`None` 表示自动检测，写作 `auto_code`。
+pub(crate) fn source_code(
+    engine: &'static str,
+    source: Option<Lang>,
+    auto_code: &'static str,
+    api_code: fn(Lang) -> Option<&'static str>,
+) -> Result<&'static str, TranslateError> {
+    match source {
+        None => Ok(auto_code),
+        Some(lang) => api_code(lang).ok_or(TranslateError::UnsupportedLanguage { engine, lang }),
+    }
+}
+
+/// 把目标语言换算为端点使用的代码；不支持时返回 [`TranslateError::UnsupportedLanguage`]。
+pub(crate) fn target_code(
+    engine: &'static str,
+    target: Lang,
+    api_code: fn(Lang) -> Option<&'static str>,
+) -> Result<&'static str, TranslateError> {
+    api_code(target).ok_or(TranslateError::UnsupportedLanguage {
+        engine,
+        lang: target,
+    })
 }
 
 static UUID_SEQ: AtomicU64 = AtomicU64::new(0);

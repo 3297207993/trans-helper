@@ -15,7 +15,10 @@ use reqwest::multipart;
 use serde::Deserialize;
 
 use crate::lang::Lang;
-use crate::translator::{TranslateError, Translator, new_uuid, read_ok_body};
+use crate::translator::{
+    BROWSER_UA, TranslateError, Translator, new_uuid, read_json, read_ok_body, source_code,
+    target_code,
+};
 
 const KEY_ENDPOINT: &str = "https://dict-trans.youdao.com/translate/key";
 const TRANSLATE_ENDPOINT: &str = "https://dict-trans.youdao.com/webtranslate/sse";
@@ -29,8 +32,8 @@ const CLIENT: &str = "webmain";
 const KEYFROM: &str = "webfanyi.webmain";
 const MODEL_NAME: &str = "llmLite";
 const MODEL_CODE: &str = "M06";
-
-const BROWSER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
+/// 有道的自动检测源语言写法。
+const AUTO_SOURCE: &str = "auto";
 
 /// 有道网页版支持的语言（波兰语 `pl`、土耳其语 `tr` 不在其语言列表中）。
 const SUPPORTED_LANGS: &[Lang] = &[
@@ -81,20 +84,6 @@ fn api_code(lang: Lang) -> Option<&'static str> {
         Lang::Id => "id",
         Lang::Nl => "nl",
         Lang::Pl | Lang::Tr => return None,
-    })
-}
-
-fn source_code(engine: &'static str, source: Option<Lang>) -> Result<&'static str, TranslateError> {
-    match source {
-        None => Ok("auto"),
-        Some(lang) => api_code(lang).ok_or(TranslateError::UnsupportedLanguage { engine, lang }),
-    }
-}
-
-fn target_code(engine: &'static str, target: Lang) -> Result<&'static str, TranslateError> {
-    api_code(target).ok_or(TranslateError::UnsupportedLanguage {
-        engine,
-        lang: target,
     })
 }
 
@@ -226,13 +215,7 @@ impl YoudaoWeb {
             .header("Accept", "application/json")
             .send()
             .await?;
-        let body = read_ok_body(resp).await?;
-        let parsed: KeyResponse = serde_json::from_str(&body).map_err(|e| {
-            TranslateError::invalid_response(
-                format!("有道取密钥响应不是合法 JSON: {e}"),
-                body.clone(),
-            )
-        })?;
+        let (parsed, body): (KeyResponse, String) = read_json(resp, "有道取密钥").await?;
         let data = parsed
             .data
             .filter(|d| !d.secret_key.is_empty() && !d.token.is_empty());
@@ -268,8 +251,8 @@ impl Translator for YoudaoWeb {
         source: Option<Lang>,
         target: Lang,
     ) -> Result<String, TranslateError> {
-        let sl = source_code(self.name(), source)?;
-        let tl = target_code(self.name(), target)?;
+        let sl = source_code(self.name(), source, AUTO_SOURCE, api_code)?;
+        let tl = target_code(self.name(), target, api_code)?;
 
         if text.is_empty() {
             return Ok(String::new());

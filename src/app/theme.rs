@@ -224,6 +224,15 @@ pub fn install_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
+/// 两种主题共用的悬浮滚动条样式。
+fn floating_scroll_style() -> ScrollStyle {
+    let mut scroll = ScrollStyle::floating();
+    scroll.bar_width = 7.0;
+    scroll.floating_width = 3.0;
+    scroll.bar_inner_margin = 2.0;
+    scroll
+}
+
 /// 安装与主题无关的排版参数（间距、文字样式、滚动条等）。
 pub fn install_style(ctx: &egui::Context) {
     ctx.all_styles_mut(|style| {
@@ -243,11 +252,7 @@ pub fn install_style(ctx: &egui::Context) {
         style.spacing.interact_size = egui::vec2(36.0, 32.0);
         style.spacing.menu_margin = Margin::same(6);
 
-        let mut scroll = ScrollStyle::floating();
-        scroll.bar_width = 7.0;
-        scroll.floating_width = 3.0;
-        scroll.bar_inner_margin = 2.0;
-        style.spacing.scroll = scroll;
+        style.spacing.scroll = floating_scroll_style();
 
         style.animation_time = 0.14;
     });
@@ -334,12 +339,6 @@ pub fn apply_theme(ctx: &egui::Context, dark: bool) {
     ctx.set_visuals_of(theme, v);
     // 弹层与滚动条跟随主题
     ctx.style_mut_of(theme, |style| {
-        style.spacing.scroll = {
-            let mut scroll = ScrollStyle::floating();
-            scroll.bar_width = 7.0;
-            scroll.floating_width = 3.0;
-            scroll.bar_inner_margin = 2.0;
-            scroll
-        };
+        style.spacing.scroll = floating_scroll_style();
     });
 }

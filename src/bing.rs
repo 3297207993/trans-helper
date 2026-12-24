@@ -14,12 +14,15 @@ use async_trait::async_trait;
 use serde_json::Value;
 
 use crate::lang::Lang;
-use crate::translator::{TranslateError, Translator, read_ok_body};
+use crate::translator::{
+    BROWSER_UA, TranslateError, Translator, read_ok_body, source_code, target_code,
+};
 
 const TRANSLATOR_PAGE: &str = "https://www.bing.com/translator";
 const TRANSLATE_ENDPOINT: &str = "https://www.bing.com/ttranslatev3";
 const DEFAULT_IID: &str = "translator.5023";
-const BROWSER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
+/// Bing 端点的自动检测源语言写法。
+const AUTO_SOURCE: &str = "auto-detect";
 
 fn default_client() -> reqwest::Client {
     reqwest::Client::builder()
@@ -31,42 +34,9 @@ fn default_client() -> reqwest::Client {
         .expect("构建默认 HTTP 客户端失败")
 }
 
-/// 把统一的 [`Lang`] 换算为 Bing 使用的语言代码；不支持时返回 `None`。
+/// 把统一的 [`Lang`] 换算为 Bing 使用的语言代码；Bing 的代码与 [`Lang::code`] 一致。
 fn api_code(lang: Lang) -> Option<&'static str> {
-    Some(match lang {
-        Lang::ZhHans => "zh-Hans",
-        Lang::ZhHant => "zh-Hant",
-        Lang::En => "en",
-        Lang::Ja => "ja",
-        Lang::Ko => "ko",
-        Lang::Fr => "fr",
-        Lang::De => "de",
-        Lang::Es => "es",
-        Lang::Ru => "ru",
-        Lang::Pt => "pt",
-        Lang::It => "it",
-        Lang::Ar => "ar",
-        Lang::Th => "th",
-        Lang::Vi => "vi",
-        Lang::Id => "id",
-        Lang::Nl => "nl",
-        Lang::Pl => "pl",
-        Lang::Tr => "tr",
-    })
-}
-
-fn source_code(engine: &'static str, source: Option<Lang>) -> Result<&'static str, TranslateError> {
-    match source {
-        None => Ok("auto-detect"),
-        Some(lang) => api_code(lang).ok_or(TranslateError::UnsupportedLanguage { engine, lang }),
-    }
-}
-
-fn target_code(engine: &'static str, target: Lang) -> Result<&'static str, TranslateError> {
-    api_code(target).ok_or(TranslateError::UnsupportedLanguage {
-        engine,
-        lang: target,
-    })
+    Some(lang.code())
 }
 
 /// 解析 `params_AbusePreventionHelper = [key,"token",ttl]`。
@@ -286,8 +256,8 @@ impl Translator for BingTranslator {
         source: Option<Lang>,
         target: Lang,
     ) -> Result<String, TranslateError> {
-        let from = source_code(self.name(), source)?;
-        let to = target_code(self.name(), target)?;
+        let from = source_code(self.name(), source, AUTO_SOURCE, api_code)?;
+        let to = target_code(self.name(), target, api_code)?;
 
         if text.is_empty() {
             return Ok(String::new());
@@ -341,7 +311,13 @@ mod tests {
     fn language_codes() {
         assert_eq!(api_code(Lang::ZhHans), Some("zh-Hans"));
         assert_eq!(api_code(Lang::ZhHant), Some("zh-Hant"));
-        assert_eq!(source_code("bing-web", None).unwrap(), "auto-detect");
-        assert_eq!(source_code("bing-web", Some(Lang::En)).unwrap(), "en");
+        assert_eq!(
+            source_code("bing-web", None, AUTO_SOURCE, api_code).unwrap(),
+            "auto-detect"
+        );
+        assert_eq!(
+            source_code("bing-web", Some(Lang::En), AUTO_SOURCE, api_code).unwrap(),
+            "en"
+        );
     }
 }

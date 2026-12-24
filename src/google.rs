@@ -6,34 +6,25 @@ use async_trait::async_trait;
 use serde_json::Value;
 
 use crate::lang::Lang;
-use crate::translator::{TranslateError, Translator};
+use crate::translator::{
+    BROWSER_UA, TranslateError, Translator, read_json, source_code, target_code,
+};
 
 const CLIENTS5_ENDPOINT: &str = "https://clients5.google.com/translate_a/t";
 const GTX_ENDPOINT: &str = "https://translate.googleapis.com/translate_a/single";
 
-/// 常规桌面浏览器 UA。
-///
-/// 实测 gtx 端点对 curl 默认 UA 返回 429，而对带浏览器 UA 的 reqwest（HTTP/2 + rustls）返回 200。
-const BROWSER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
+/// Google 端点的自动检测源语言写法。
+const AUTO_SOURCE: &str = "auto";
 
 /// 默认客户端：浏览器 UA、30 秒超时，读取系统代理环境变量（`HTTP_PROXY` / `HTTPS_PROXY`）。
+///
+/// 实测 gtx 端点对 curl 默认 UA 返回 429，而对带浏览器 UA 的 reqwest（HTTP/2 + rustls）返回 200。
 fn default_client() -> reqwest::Client {
     reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
         .user_agent(BROWSER_UA)
         .build()
         .expect("构建默认 HTTP 客户端失败")
-}
-
-/// 发送请求并读取 JSON 响应体；非 2xx 状态码转为 [`TranslateError::HttpStatus`]。
-async fn read_json_body(resp: reqwest::Response) -> Result<Value, TranslateError> {
-    let status = resp.status();
-    let body = resp.text().await?;
-    if !status.is_success() {
-        return Err(TranslateError::HttpStatus { status, body });
-    }
-    serde_json::from_str(&body)
-        .map_err(|e| TranslateError::invalid_response(format!("响应不是合法 JSON: {e}"), body))
 }
 
 /// 把统一的 [`Lang`] 换算为 Google 端点使用的语言代码；不支持时返回 `None`。
@@ -62,22 +53,6 @@ fn api_code(lang: Lang) -> Option<&'static str> {
         Lang::Nl => "nl",
         Lang::Pl => "pl",
         Lang::Tr => "tr",
-    })
-}
-
-/// 源语言代码：`None` 映射为 Google 的自动检测写法 `auto`。
-fn source_code(engine: &'static str, source: Option<Lang>) -> Result<&'static str, TranslateError> {
-    match source {
-        None => Ok("auto"),
-        Some(lang) => api_code(lang).ok_or(TranslateError::UnsupportedLanguage { engine, lang }),
-    }
-}
-
-/// 目标语言代码；不支持时返回 [`TranslateError::UnsupportedLanguage`]。
-fn target_code(engine: &'static str, target: Lang) -> Result<&'static str, TranslateError> {
-    api_code(target).ok_or(TranslateError::UnsupportedLanguage {
-        engine,
-        lang: target,
     })
 }
 
@@ -134,8 +109,8 @@ impl Translator for GoogleClients5 {
         target: Lang,
     ) -> Result<String, TranslateError> {
         // 先做语言映射与校验，不支持的语言不发起网络请求
-        let sl = source_code(self.name(), source)?;
-        let tl = target_code(self.name(), target)?;
+        let sl = source_code(self.name(), source, AUTO_SOURCE, api_code)?;
+        let tl = target_code(self.name(), target, api_code)?;
 
         if text.is_empty() {
             return Ok(String::new());
@@ -152,14 +127,14 @@ impl Translator for GoogleClients5 {
             ])
             .send()
             .await?;
-        let body = read_json_body(resp).await?;
+        let (body, raw): (Value, String) = read_json(resp, "").await?;
 
         // 响应结构随源语言模式变化：
         // - 指定源语言：["你好世界"]
         // - 自动检测：  [["你好世界", "en"]]（第一项为译文，第二项为检测到的源语言）
         // 多句时可能有多项，全部拼接。
         let parts = body.as_array().ok_or_else(|| {
-            TranslateError::invalid_response("clients5 应返回 JSON 数组", body.to_string())
+            TranslateError::invalid_response("clients5 应返回 JSON 数组", raw.clone())
         })?;
         let mut out = String::new();
         for part in parts {
@@ -168,13 +143,13 @@ impl Translator for GoogleClients5 {
                 Value::Array(inner) => inner.first().and_then(Value::as_str).ok_or_else(|| {
                     TranslateError::invalid_response(
                         "clients5 自动检测模式的下标 0 应为译文",
-                        body.to_string(),
+                        raw.clone(),
                     )
                 })?,
                 _ => {
                     return Err(TranslateError::invalid_response(
                         "clients5 数组元素应为字符串或 [译文, 源语言] 数组",
-                        body.to_string(),
+                        raw.clone(),
                     ));
                 }
             };
@@ -183,7 +158,7 @@ impl Translator for GoogleClients5 {
         if out.is_empty() {
             return Err(TranslateError::invalid_response(
                 "clients5 返回了空译文",
-                body.to_string(),
+                raw.clone(),
             ));
         }
         Ok(out)
@@ -240,8 +215,8 @@ impl Translator for GoogleGtx {
         target: Lang,
     ) -> Result<String, TranslateError> {
         // 先做语言映射与校验，不支持的语言不发起网络请求
-        let sl = source_code(self.name(), source)?;
-        let tl = target_code(self.name(), target)?;
+        let sl = source_code(self.name(), source, AUTO_SOURCE, api_code)?;
+        let tl = target_code(self.name(), target, api_code)?;
 
         if text.is_empty() {
             return Ok(String::new());
@@ -259,12 +234,12 @@ impl Translator for GoogleGtx {
             ])
             .send()
             .await?;
-        let body = read_json_body(resp).await?;
+        let (body, raw): (Value, String) = read_json(resp, "").await?;
 
         // 响应形如 [[["你好世界","hello world",null,null,10]], null, "en", ...]
         // body[0] 为分段数组，每段第 0 项是译文，按顺序拼接即完整译文。
         let segments = body.get(0).and_then(Value::as_array).ok_or_else(|| {
-            TranslateError::invalid_response("gtx 响应缺少分段数组 body[0]", body.to_string())
+            TranslateError::invalid_response("gtx 响应缺少分段数组 body[0]", raw.clone())
         })?;
         let mut out = String::new();
         for segment in segments {
@@ -275,7 +250,7 @@ impl Translator for GoogleGtx {
         if out.is_empty() {
             return Err(TranslateError::invalid_response(
                 "gtx 返回了空译文",
-                body.to_string(),
+                raw.clone(),
             ));
         }
         Ok(out)
