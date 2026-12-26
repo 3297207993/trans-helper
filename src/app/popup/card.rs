@@ -11,7 +11,7 @@ use trans_helper::Lang;
 
 use super::{
     Action, CARD_WIDTH, COPIED_FEEDBACK, FOOTER_H, GAP_L, GAP_S, HEADER_H, PAD_X, PAD_Y, Popup,
-    State, request,
+    State, drag_grip, request,
 };
 use crate::app::lang_label;
 use crate::app::theme::{Palette, bold_font};
@@ -26,6 +26,8 @@ const SOURCE_MAX_LINES: f32 = 6.0;
 const SOURCE_SCROLL_RESERVE: f32 = 10.0;
 /// 译文区固定高度（逻辑点）；译文超出后只在译文区内滚动，不改变卡片高度。
 const TRANS_H: f32 = 102.0;
+/// 标题栏左侧拖动柄与标题文字之间的间距（逻辑点）。
+const HEADER_GRIP_GAP: f32 = 6.0;
 
 /// 给定原文时的翻译卡片尺寸（逻辑点）。
 ///
@@ -86,15 +88,15 @@ fn layout_source(
     ctx.fonts_mut(|f| f.layout_job(job))
 }
 
-/// 阶段二：点击「翻译」后展开的翻译卡片。
-pub(super) fn draw_card(ui: &mut Ui, ctx: &egui::Context, popup: &mut Popup, p: &Palette) {
+/// 阶段二：点击「翻译」后展开的翻译卡片，返回标题栏拖动柄本帧是否正被按住拖动。
+pub(super) fn draw_card(ui: &mut Ui, ctx: &egui::Context, popup: &mut Popup, p: &Palette) -> bool {
     // 快照显示数据，绘制期间不再借用 popup
     let source = popup.source.clone();
     let state = popup.state.clone();
     let target = popup.target;
 
     let inner = ui.max_rect().shrink2(vec2(PAD_X, PAD_Y));
-    let header_bottom = draw_header(ui, ctx, popup, inner, target, p);
+    let (header_bottom, dragging) = draw_header(ui, ctx, popup, inner, target, p);
 
     // ---- 原文 ----
     let (source_galley, source_h) = source_layout(ctx, &source, inner.width(), p.ink_soft);
@@ -118,9 +120,11 @@ pub(super) fn draw_card(ui: &mut Ui, ctx: &egui::Context, popup: &mut Popup, p: 
         vec2(inner.width(), FOOTER_H),
     );
     draw_footer(ui, ctx, popup, footer, &state, p);
+    dragging
 }
 
-/// 顶部：标题、目标语言与关闭按钮。返回头部区域的下边缘 y。
+/// 顶部：拖动柄、标题、目标语言与关闭按钮。
+/// 返回头部区域的下边缘 y，以及拖动柄本帧是否正被按住拖动。
 fn draw_header(
     ui: &mut Ui,
     ctx: &egui::Context,
@@ -128,12 +132,20 @@ fn draw_header(
     inner: Rect,
     target: Lang,
     p: &Palette,
-) -> f32 {
+) -> (f32, bool) {
     let header = Rect::from_min_size(inner.min, vec2(inner.width(), HEADER_H));
+    // 标题栏左侧的拖动柄：按住它可移动卡片
+    let grip_rect = Rect::from_min_size(header.min, vec2(HEADER_H, HEADER_H));
+    let dragging = drag_grip(ui, grip_rect, "card", p);
+
+    let text_rect = Rect::from_min_max(
+        pos2(grip_rect.right() + HEADER_GRIP_GAP, header.top()),
+        pos2(inner.right() - HEADER_H, header.bottom()),
+    );
     let mut header_ui = ui.new_child(
         egui::UiBuilder::new()
             .id_salt("popup_header")
-            .max_rect(header)
+            .max_rect(text_rect)
             .layout(Layout::left_to_right(Align::Center)),
     );
     header_ui.label(
@@ -163,7 +175,7 @@ fn draw_header(
     if close.on_hover_text("关闭（Esc）").clicked() {
         request(popup, ctx, Action::Close);
     }
-    header.bottom()
+    (header.bottom(), dragging)
 }
 
 /// 原文：圆角文本框，高度与内容匹配；原文过长时在框内滚动。
@@ -361,7 +373,13 @@ mod tests {
             copied_until: None,
             seen_focus: false,
             action: None,
+            bar_anchor: pos2(0.0, 0.0),
+            card_anchor: pos2(0.0, 0.0),
+            card_size: size,
+            drag: None,
+            drag_press: None,
         }));
+        let cursor = crate::app::selection::CursorTracker::default();
         let input = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), size)),
             ..Default::default()
@@ -370,7 +388,7 @@ mod tests {
         // 跑两帧：第一帧让滚动区完成测量
         for _ in 0..2 {
             let out = ctx.run_ui(input.clone(), |ui| {
-                crate::app::popup::draw(ui, &popup);
+                crate::app::popup::draw(ui, &popup, &cursor);
             });
             shapes = out.shapes;
         }

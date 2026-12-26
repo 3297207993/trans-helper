@@ -7,7 +7,7 @@ use std::time::Instant;
 
 use eframe::egui::{self, Color32, Painter, Pos2, Rect, Response, Shadow, Stroke, Ui, pos2, vec2};
 
-use super::{Action, COPIED_FEEDBACK, Popup, Stage, request};
+use super::{Action, COPIED_FEEDBACK, Popup, Stage, drag_grip, mix, request};
 use crate::app::theme::{Palette, bold_font};
 use crate::app::widgets::{
     button_response, hover_press, paint_check_icon, paint_copy_icon, paint_open_icon,
@@ -24,18 +24,9 @@ const BAR_BTN_PAD_GHOST: f32 = 11.0;
 const BAR_GROUP_GAP: f32 = 6.0;
 const BAR_DIVIDER_W: f32 = 1.0;
 const BAR_SECONDARY_GAP: f32 = 2.0;
-
-/// 两个颜色之间做线性混合（用于悬停渐变动画）。
-fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
-    let t = t.clamp(0.0, 1.0);
-    let lerp = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
-    Color32::from_rgba_unmultiplied(
-        lerp(a.r(), b.r()),
-        lerp(a.g(), b.g()),
-        lerp(a.b(), b.b()),
-        lerp(a.a(), b.a()),
-    )
-}
+/// 左侧拖动柄的宽度与左边距（高度与按钮一致）。
+const BAR_GRIP_W: f32 = 24.0;
+const BAR_GRIP_PAD: f32 = 5.0;
 
 /// 工具条按钮上的小图标。
 #[derive(Clone, Copy)]
@@ -148,14 +139,15 @@ fn bar_button(
     response
 }
 
-/// 阶段一：划选后弹出的工具条。
+/// 阶段一：划选后弹出的工具条，返回左侧拖动柄本帧是否正被按住拖动。
 ///
-/// 按钮宽度按实际字宽计算并整体居中；复制按钮按「已复制」预留宽度，
-/// 切换状态时宽度不变。
-pub(super) fn draw_bar(ui: &mut Ui, ctx: &egui::Context, popup: &mut Popup, p: &Palette) {
+/// 左侧是拖动柄（按住可移动工具条），按钮组在右侧剩余区域内按实际字宽居中；
+/// 复制按钮按「已复制」预留宽度，切换状态时宽度不变。
+pub(super) fn draw_bar(ui: &mut Ui, ctx: &egui::Context, popup: &mut Popup, p: &Palette) -> bool {
     let full = ui.max_rect();
     let painter = ui.painter().clone();
     let cy = full.center().y;
+    let top = cy - BAR_BTN_H * 0.5;
     let font = bold_font(13.0);
     let text_w = |s: &str| {
         painter
@@ -163,6 +155,12 @@ pub(super) fn draw_bar(ui: &mut Ui, ctx: &egui::Context, popup: &mut Popup, p: &
             .size()
             .x
     };
+
+    let grip_rect = Rect::from_min_size(
+        pos2(full.left() + BAR_GRIP_PAD, top),
+        vec2(BAR_GRIP_W, BAR_BTN_H),
+    );
+    let dragging = drag_grip(ui, grip_rect, "bar", p);
 
     // 按实际字宽计算按钮宽度；复制按钮按「已复制」预留，切换状态时宽度不变
     let translate_w = BAR_BTN_PAD_PRIMARY * 2.0 + BAR_ICON + BAR_ICON_GAP + text_w("翻译");
@@ -172,8 +170,9 @@ pub(super) fn draw_bar(ui: &mut Ui, ctx: &egui::Context, popup: &mut Popup, p: &
 
     let group = BAR_GROUP_GAP + BAR_DIVIDER_W + BAR_GROUP_GAP;
     let content_w = translate_w + group + open_w + BAR_SECONDARY_GAP + copy_w;
-    let left = (full.center().x - content_w * 0.5).max(full.left() + 4.0);
-    let top = cy - BAR_BTN_H * 0.5;
+    // 按钮组在拖动柄右侧的剩余区域内居中
+    let area_left = grip_rect.right();
+    let left = (area_left + (full.right() - area_left - content_w) * 0.5).max(area_left + 4.0);
 
     let translate_rect = Rect::from_min_size(pos2(left, top), vec2(translate_w, BAR_BTN_H));
     let divider_x = translate_rect.right() + BAR_GROUP_GAP + BAR_DIVIDER_W * 0.5;
@@ -238,6 +237,7 @@ pub(super) fn draw_bar(ui: &mut Ui, ctx: &egui::Context, popup: &mut Popup, p: &
         popup.copied_until = Some(Instant::now() + COPIED_FEEDBACK);
         ctx.request_repaint_after(COPIED_FEEDBACK);
     }
+    dragging
 }
 
 #[cfg(test)]

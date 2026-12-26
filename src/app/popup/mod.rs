@@ -6,6 +6,8 @@
 //!
 //! 状态放在 [`Popup`] 中，由 `Arc<Mutex<Popup>>` 在主窗口逻辑与视口回调之间共享。
 //! 视口回调只绘制界面、更新共享状态并发出 [`Action`]；后台翻译与窗口开关仍由 `App` 处理。
+//! 两个阶段都带一个拖动柄：按住拖动柄可移动窗口，窗口位置由共享状态里的锚点决定，
+//! 拖动时按全局光标位置更新。
 //!
 //! 子模块按职责拆分：`window` 负责视口配置、屏幕定位与原生窗口细节，
 //! `bar` 与 `card` 分别绘制工具条和翻译卡片。
@@ -22,19 +24,26 @@ pub use window::{anchors_near_cursor, hidden_builder, prepare_window, screen_to_
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use eframe::egui::{self, Pos2, Rect, Stroke, Ui, Vec2, vec2};
+use eframe::egui::{self, Color32, CursorIcon, PointerButton, Pos2, Rect, Stroke, Ui, Vec2, vec2};
 use trans_helper::Lang;
 
+use super::selection::CursorTracker;
 use super::theme::Palette;
+use crate::app::widgets::hover_press;
 
 /// 浮窗标题；Windows 下也用于按标题找回隐藏创建的浮窗。
 const POPUP_TITLE: &str = "trans-helper 划词翻译";
 /// 翻译卡片宽度（逻辑点）；高度随原文行数变化，见 [`card_size`]。
 pub const CARD_WIDTH: f32 = 400.0;
-/// 工具条尺寸（逻辑点）：按钮按实际字宽居中排布，宽度留少量余量。
-pub const BAR_SIZE: Vec2 = vec2(304.0, 46.0);
+/// 工具条尺寸（逻辑点）：左侧是拖动柄，按钮组在其余区域按实际字宽居中，宽度留少量余量。
+pub const BAR_SIZE: Vec2 = vec2(336.0, 46.0);
 /// 「已复制」提示的保留时长。
 const COPIED_FEEDBACK: Duration = Duration::from_millis(1600);
+/// 拖动开始时的按下点在这段时间内仍被认作「点在浮窗上」。
+/// 全局输入监听的通知可能晚于窗口移动才被处理，超时后不再匹配，避免影响之后的点击。
+const DRAG_PRESS_GRACE: Duration = Duration::from_millis(1000);
+/// 匹配拖动按下点时允许的误差（逻辑点，吸收坐标换算的舍入）。
+const DRAG_PRESS_TOLERANCE: f32 = 2.0;
 /// 浮窗相对鼠标松开点的偏移（逻辑点）。
 const OFFSET: Vec2 = vec2(14.0, 18.0);
 /// 翻译卡片的内边距与各区块高度 / 间距（逻辑点）。
@@ -77,6 +86,15 @@ pub enum Action {
     Retry,
 }
 
+/// 正在拖动浮窗时的起始信息。
+#[derive(Debug, Clone, Copy)]
+struct DragState {
+    /// 按下点在浮窗内的位置（逻辑点）；拖动全程保持窗口与光标的相对偏移不变。
+    grab_offset: Vec2,
+    /// 按下时视口的缩放系数（Windows 下把按下点的逻辑偏移换算为物理像素）。
+    start_pp: f32,
+}
+
 /// 浮窗共享状态。
 pub struct Popup {
     pub dark: bool,
@@ -92,17 +110,23 @@ pub struct Popup {
     pub seen_focus: bool,
     /// 视口回调产生、等待 `App::logic` 处理的动作。
     pub action: Option<Action>,
+    /// 工具条阶段左上角位置（逻辑点）；拖动工具条会更新它。
+    bar_anchor: Pos2,
+    /// 翻译卡片阶段左上角位置（逻辑点）；拖动卡片会更新它。
+    card_anchor: Pos2,
+    /// 翻译卡片尺寸（逻辑点）：宽度固定，高度按原文换行后的内容计算。
+    card_size: Vec2,
+    /// 正在进行的窗口拖动；松开后清空。
+    drag: Option<DragState>,
+    /// 最近一次开始拖动时按下点的全局逻辑坐标与时间。
+    /// 这次按下会被全局监听报告为 `InputNotice::Press`，而窗口可能已经被拖离原位，
+    /// 处理通知时按当前位置判断会误以为点在了浮窗外。
+    drag_press: Option<(Pos2, Instant)>,
 }
 
-/// 一个打开的浮窗：共享状态、两个阶段的左上角位置与划词代数。
+/// 一个打开的浮窗：共享状态与划词代数。
 pub struct PopupHandle {
     pub view: Arc<Mutex<Popup>>,
-    /// 工具条阶段左上角位置（逻辑点）。
-    pub bar_anchor: Pos2,
-    /// 翻译卡片阶段左上角位置（逻辑点）。
-    pub card_anchor: Pos2,
-    /// 翻译卡片尺寸（逻辑点）：宽度固定，高度按原文换行后的内容计算。
-    pub card_size: Vec2,
     /// 打开这个浮窗时的划词代数，用于匹配后台翻译结果。
     pub generation: u64,
 }
@@ -126,12 +150,14 @@ impl PopupHandle {
             copied_until: None,
             seen_focus: false,
             action: None,
-        };
-        Self {
-            view: Arc::new(Mutex::new(popup)),
             bar_anchor,
             card_anchor,
             card_size,
+            drag: None,
+            drag_press: None,
+        };
+        Self {
+            view: Arc::new(Mutex::new(popup)),
             generation,
         }
     }
@@ -143,19 +169,36 @@ impl PopupHandle {
 
     /// 当前阶段对应的视口配置（工具条与翻译卡片尺寸、位置不同）。
     pub fn viewport_builder(&self) -> egui::ViewportBuilder {
-        let (anchor, size) = match self.lock().stage {
-            Stage::Bar => (self.bar_anchor, BAR_SIZE),
-            Stage::Card => (self.card_anchor, self.card_size),
+        let view = self.lock();
+        let (anchor, size) = match view.stage {
+            Stage::Bar => (view.bar_anchor, BAR_SIZE),
+            Stage::Card => (view.card_anchor, view.card_size),
         };
         window::builder_at(anchor, size)
     }
 
     /// 当前阶段在屏幕上的逻辑矩形（非 Windows 平台过滤自身窗口用）。
     pub fn rect(&self) -> Rect {
-        match self.lock().stage {
-            Stage::Bar => Rect::from_min_size(self.bar_anchor, BAR_SIZE),
-            Stage::Card => Rect::from_min_size(self.card_anchor, self.card_size),
+        let view = self.lock();
+        match view.stage {
+            Stage::Bar => Rect::from_min_size(view.bar_anchor, BAR_SIZE),
+            Stage::Card => Rect::from_min_size(view.card_anchor, view.card_size),
         }
+    }
+
+    /// 处理一次全局监听的「按下」通知是否落在浮窗上。
+    ///
+    /// `inside_now` 是按浮窗当前位置判断的结果；若按下点是最近一次开始拖动浮窗的起点，
+    /// 即使窗口已被拖走也算点在浮窗上（全局监听的通知可能晚于窗口移动才被处理）。
+    /// 本次按下通知处理后清除起点记录，避免之后在旧位置点击时被误判为仍点在浮窗上。
+    pub fn press_on_popup(&self, point: Pos2, inside_now: bool) -> bool {
+        let mut view = self.lock();
+        let Some((press, at)) = view.drag_press.take() else {
+            return inside_now;
+        };
+        inside_now
+            || (at.elapsed() <= DRAG_PRESS_GRACE
+                && (point - press).length() <= DRAG_PRESS_TOLERANCE)
     }
 
     /// 工具条与翻译卡片两个阶段窗口矩形的并集（非 Windows 平台判断点击是否落在浮窗上）。
@@ -164,8 +207,9 @@ impl PopupHandle {
     /// 取并集避免把对浮窗自身的点击误判为点在浮窗外。
     #[cfg(not(windows))]
     pub fn hit_rect(&self) -> Rect {
-        Rect::from_min_size(self.bar_anchor, BAR_SIZE)
-            .union(Rect::from_min_size(self.card_anchor, self.card_size))
+        let view = self.lock();
+        Rect::from_min_size(view.bar_anchor, BAR_SIZE)
+            .union(Rect::from_min_size(view.card_anchor, view.card_size))
     }
 }
 
@@ -220,8 +264,56 @@ fn request(popup: &mut Popup, ctx: &egui::Context, action: Action) {
     }
 }
 
+/// 两个颜色之间做线性混合（用于悬停渐变动画）。
+pub(super) fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let lerp = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
+    Color32::from_rgba_unmultiplied(
+        lerp(a.r(), b.r()),
+        lerp(a.g(), b.g()),
+        lerp(a.b(), b.b()),
+        lerp(a.a(), b.a()),
+    )
+}
+
+/// 浮窗的拖动柄：按住它拖动可移动整个窗口，返回本帧是否正被左键按住拖动。
+///
+/// 只感知拖动、不感知点击，因此按下即开始跟手拖动（没有拖动阈值），也不会与按钮点击冲突。
+pub(super) fn drag_grip(ui: &mut Ui, rect: Rect, id_salt: &str, p: &Palette) -> bool {
+    let response = ui
+        .interact(
+            rect,
+            ui.make_persistent_id(("popup_drag_grip", id_salt)),
+            egui::Sense::drag(),
+        )
+        .on_hover_cursor(CursorIcon::Grab);
+    let (hovered, pressed) = hover_press(&response, true);
+    let t = ui.ctx().animate_bool_with_time(response.id, hovered, 0.12);
+    let painter = ui.painter();
+    let bg = if pressed {
+        p.surface_hover
+    } else {
+        mix(p.surface, p.surface_hover, t)
+    };
+    painter.rect_filled(rect, 8.0, bg);
+
+    // 2 列 × 3 行的点阵，作为可拖动柄的视觉提示
+    let dot = if pressed {
+        p.accent_text
+    } else {
+        mix(p.muted, p.ink_soft, t)
+    };
+    let center = rect.center();
+    for row in [-1.0_f32, 0.0, 1.0] {
+        for col in [-2.6_f32, 2.6] {
+            painter.circle_filled(center + vec2(col, row * 4.2), 1.4, dot);
+        }
+    }
+    response.dragged_by(PointerButton::Primary)
+}
+
 /// 延迟视口的回调：绘制背景与公共行为，再按阶段绘制工具条或翻译卡片。
-pub fn draw(ui: &mut Ui, shared: &Arc<Mutex<Popup>>) {
+pub fn draw(ui: &mut Ui, shared: &Arc<Mutex<Popup>>, cursor: &CursorTracker) {
     let ctx = ui.ctx().clone();
     let mut popup = lock(shared);
     let p = Palette::for_mode(popup.dark);
@@ -257,10 +349,75 @@ pub fn draw(ui: &mut Ui, shared: &Arc<Mutex<Popup>>) {
         request(&mut popup, &ctx, Action::Close);
     }
 
-    match popup.stage {
+    // 两个阶段各自绘制拖动柄，并返回拖动柄本帧是否正被按住拖动
+    let grabbing = match popup.stage {
         Stage::Bar => bar::draw_bar(ui, &ctx, &mut popup, &p),
         Stage::Card => card::draw_card(ui, &ctx, &mut popup, &p),
+    };
+    update_drag(&ctx, &mut popup, cursor, grabbing);
+}
+
+/// 按住拖动浮窗时按全局光标位置移动窗口。
+///
+/// 不用 `ViewportCommand::StartDrag`：Windows 与 Linux/X11 下浮窗是不抢焦点的非激活窗口，
+/// 而 egui-winit 只在窗口有焦点时才触发系统拖动；这里直接更新当前阶段的左上角，
+/// 既能把窗口移到光标处，也保持源窗口的焦点不变。
+fn update_drag(ctx: &egui::Context, popup: &mut Popup, cursor: &CursorTracker, grabbing: bool) {
+    if !grabbing {
+        popup.drag = None;
+        return;
     }
+    ctx.set_cursor_icon(CursorIcon::Grabbing);
+    let drag = match popup.drag {
+        Some(drag) => drag,
+        None => {
+            // 按下时记下按压点在窗口内的位置，拖动全程让窗口相对光标保持同样的偏移。
+            let press = ctx
+                .input(|i| i.pointer.press_origin())
+                .or_else(|| ctx.input(|i| i.pointer.interact_pos()))
+                .unwrap_or(Pos2::ZERO);
+            // 记下此次按下的全局位置：全局监听随后报告的 Press 通知不能按移动后的窗口位置判断
+            let window_anchor = match popup.stage {
+                Stage::Bar => popup.bar_anchor,
+                Stage::Card => popup.card_anchor,
+            };
+            popup.drag_press = Some((window_anchor + press.to_vec2(), Instant::now()));
+            let drag = DragState {
+                grab_offset: press.to_vec2(),
+                start_pp: ctx.pixels_per_point(),
+            };
+            popup.drag = Some(drag);
+            drag
+        }
+    };
+    let Some(pos) = cursor.get() else { return };
+    let anchor = window::dragged_anchor(ctx, pos, drag.grab_offset, drag.start_pp);
+    let moved = match popup.stage {
+        Stage::Bar => {
+            // 工具条被拖动后，展开的翻译卡片从拖动后的位置展开
+            if popup.bar_anchor != anchor || popup.card_anchor != anchor {
+                popup.bar_anchor = anchor;
+                popup.card_anchor = anchor;
+                true
+            } else {
+                false
+            }
+        }
+        Stage::Card => {
+            if popup.card_anchor != anchor {
+                popup.card_anchor = anchor;
+                true
+            } else {
+                false
+            }
+        }
+    };
+    if moved {
+        ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(anchor));
+    }
+    // 全局光标由输入钩子异步更新，最后一小段移动可能晚于窗口自身的鼠标事件到达；
+    // 拖动期间保持重绘，确保窗口能追上光标的最终位置。
+    ctx.request_repaint_after(Duration::from_millis(16));
 }
 
 #[cfg(test)]
@@ -341,5 +498,277 @@ mod tests {
             handle.rect(),
             Rect::from_min_size(pos2(30.0, 40.0), card_size)
         );
+    }
+
+    #[test]
+    fn dragging_bar_moves_window_with_cursor() {
+        use crate::app::selection::CursorTracker;
+
+        let ctx = egui::Context::default();
+        crate::app::theme::install_fonts(&ctx);
+        let start = pos2(100.0, 100.0);
+        let handle = PopupHandle::new(
+            false,
+            "hello".to_owned(),
+            Lang::ZhHans,
+            start,
+            pos2(130.0, 140.0),
+            vec2(CARD_WIDTH, 241.0),
+            1,
+        );
+        let view = Arc::clone(&handle.view);
+        let cursor = CursorTracker::default();
+
+        let frame = |time: f64, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, BAR_SIZE)),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            ctx.run_ui(input, |ui| draw(ui, &view, &cursor))
+        };
+        let press = pos2(17.0, 23.0);
+        let pp = ctx.pixels_per_point() as f64;
+        // 第一帧注册控件，第二帧按下并记录全局光标在按下的位置
+        frame(0.0, vec![egui::Event::PointerMoved(press)]);
+        cursor.set((start.x as f64 + 17.0) * pp, (start.y as f64 + 23.0) * pp);
+        frame(
+            0.05,
+            vec![egui::Event::PointerButton {
+                pos: press,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::default(),
+            }],
+        );
+        // 按住拖动柄移动：全局光标右移 30、下移 20
+        cursor.set(
+            (start.x as f64 + 17.0 + 30.0) * pp,
+            (start.y as f64 + 23.0 + 20.0) * pp,
+        );
+        let out = frame(0.15, vec![egui::Event::PointerMoved(pos2(47.0, 43.0))]);
+
+        let moved = pos2(start.x + 30.0, start.y + 20.0);
+        {
+            let view = handle.lock();
+            assert_eq!(view.bar_anchor, moved, "工具条应跟随光标移动");
+            assert_eq!(view.card_anchor, moved, "随后展开的翻译卡片应沿用新位置");
+            assert_eq!(view.stage, Stage::Bar, "拖动不应触发按钮动作");
+            assert!(view.action.is_none());
+            assert!(view.drag.is_some());
+        }
+        let commands = &out.viewport_output[&egui::ViewportId::ROOT].commands;
+        assert!(
+            commands.contains(&egui::ViewportCommand::OuterPosition(moved)),
+            "应发出移动窗口的指令，实际指令：{commands:?}"
+        );
+        // 窗口被快速拖走后，全局监听报告的那次按下仍应被认作点在浮窗上（只匹配一次）
+        let press_global = pos2(start.x + 17.0, start.y + 23.0);
+        assert!(handle.press_on_popup(press_global, false));
+        assert!(!handle.press_on_popup(press_global, false));
+
+        // 松开后拖动状态清空
+        frame(
+            0.2,
+            vec![egui::Event::PointerButton {
+                pos: pos2(47.0, 43.0),
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::default(),
+            }],
+        );
+        assert!(handle.lock().drag.is_none());
+    }
+
+    #[test]
+    fn clicking_bar_button_still_works_with_drag_grip() {
+        let ctx = egui::Context::default();
+        crate::app::theme::install_fonts(&ctx);
+        let handle = PopupHandle::new(
+            false,
+            "hello".to_owned(),
+            Lang::ZhHans,
+            pos2(100.0, 100.0),
+            pos2(100.0, 100.0),
+            vec2(CARD_WIDTH, 241.0),
+            1,
+        );
+        let view = Arc::clone(&handle.view);
+        let cursor = CursorTracker::default();
+        let frame = |time: f64, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, BAR_SIZE)),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            ctx.run_ui(input, |ui| draw(ui, &view, &cursor))
+        };
+        // 第一帧找到强调色主按钮「翻译」的位置
+        let out = frame(0.0, vec![]);
+        let accent = Palette::for_mode(false).accent;
+        let translate_rect = out
+            .shapes
+            .iter()
+            .find_map(|cs| match &cs.shape {
+                egui::epaint::Shape::Rect(r) if r.fill == accent => Some(r.rect),
+                _ => None,
+            })
+            .expect("工具条应绘制强调色主按钮");
+        // 左侧拖动柄（x 5..29）与按钮组不应重叠
+        assert!(
+            translate_rect.left() > 29.0,
+            "按钮组应排在拖动柄右侧：{translate_rect:?}"
+        );
+        let press = translate_rect.center();
+        frame(0.05, vec![egui::Event::PointerMoved(press)]);
+        frame(
+            0.1,
+            vec![egui::Event::PointerButton {
+                pos: press,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::default(),
+            }],
+        );
+        frame(
+            0.15,
+            vec![egui::Event::PointerButton {
+                pos: press,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::default(),
+            }],
+        );
+        let view = handle.lock();
+        assert_eq!(view.stage, Stage::Card, "点击「翻译」应展开卡片");
+        assert_eq!(view.action, Some(Action::Translate));
+    }
+
+    #[test]
+    fn dragging_from_button_does_not_move_or_click() {
+        let ctx = egui::Context::default();
+        crate::app::theme::install_fonts(&ctx);
+        let start = pos2(100.0, 100.0);
+        let handle = PopupHandle::new(
+            false,
+            "hello".to_owned(),
+            Lang::ZhHans,
+            start,
+            start,
+            vec2(CARD_WIDTH, 241.0),
+            1,
+        );
+        let view = Arc::clone(&handle.view);
+        let cursor = CursorTracker::default();
+        let frame = |time: f64, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, BAR_SIZE)),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            ctx.run_ui(input, |ui| draw(ui, &view, &cursor))
+        };
+        let out = frame(0.0, vec![]);
+        let accent = Palette::for_mode(false).accent;
+        let press = out
+            .shapes
+            .iter()
+            .find_map(|cs| match &cs.shape {
+                egui::epaint::Shape::Rect(r) if r.fill == accent => Some(r.rect.center()),
+                _ => None,
+            })
+            .expect("工具条应绘制强调色主按钮");
+        let pp = ctx.pixels_per_point() as f64;
+        frame(0.05, vec![egui::Event::PointerMoved(press)]);
+        cursor.set(
+            (start.x + press.x) as f64 * pp,
+            (start.y + press.y) as f64 * pp,
+        );
+        frame(
+            0.1,
+            vec![egui::Event::PointerButton {
+                pos: press,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::default(),
+            }],
+        );
+        // 在按钮上按住并拖动：不移动窗口，也不应触发按钮点击
+        cursor.set(
+            (start.x + press.x + 30.0) as f64 * pp,
+            (start.y + press.y + 20.0) as f64 * pp,
+        );
+        frame(
+            0.2,
+            vec![egui::Event::PointerMoved(press + vec2(30.0, 20.0))],
+        );
+
+        let view = handle.lock();
+        assert_eq!(view.bar_anchor, start, "拖动柄以外的区域不应移动窗口");
+        assert_eq!(view.stage, Stage::Bar, "拖动不应触发按钮点击");
+        assert!(view.action.is_none());
+    }
+
+    #[test]
+    fn dragging_card_moves_card_only() {
+        use crate::app::selection::CursorTracker;
+
+        let ctx = egui::Context::default();
+        crate::app::theme::install_fonts(&ctx);
+        let bar_anchor = pos2(100.0, 100.0);
+        let card_size = vec2(CARD_WIDTH, 241.0);
+        let card_anchor = pos2(120.0, 110.0);
+        let handle = PopupHandle::new(
+            false,
+            "hello".to_owned(),
+            Lang::ZhHans,
+            bar_anchor,
+            card_anchor,
+            card_size,
+            1,
+        );
+        handle.lock().stage = Stage::Card;
+        let view = Arc::clone(&handle.view);
+        let cursor = CursorTracker::default();
+
+        let frame = |time: f64, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, card_size)),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            ctx.run_ui(input, |ui| draw(ui, &view, &cursor))
+        };
+        // 在标题栏左侧的拖动柄上按下，拖动（-20, +15）
+        let press = pos2(27.0, 23.0);
+        let pp = ctx.pixels_per_point() as f64;
+        frame(0.0, vec![egui::Event::PointerMoved(press)]);
+        cursor.set(
+            (card_anchor.x as f64 + 27.0) * pp,
+            (card_anchor.y as f64 + 23.0) * pp,
+        );
+        frame(
+            0.05,
+            vec![egui::Event::PointerButton {
+                pos: press,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::default(),
+            }],
+        );
+        cursor.set(
+            (card_anchor.x as f64 + 27.0 - 20.0) * pp,
+            (card_anchor.y as f64 + 23.0 + 15.0) * pp,
+        );
+        frame(0.15, vec![egui::Event::PointerMoved(pos2(7.0, 38.0))]);
+
+        let moved = pos2(card_anchor.x - 20.0, card_anchor.y + 15.0);
+        let view = handle.lock();
+        assert_eq!(view.card_anchor, moved, "卡片应跟随光标移动");
+        assert_eq!(view.bar_anchor, bar_anchor, "拖动卡片不应改变工具条位置");
     }
 }

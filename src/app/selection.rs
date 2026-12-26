@@ -25,6 +25,33 @@ pub struct DragSelect {
     pub y: f64,
 }
 
+/// 全局光标位置（屏幕坐标，单位与 [`DragSelect`] 一致）。
+///
+/// 拖动浮窗需要知道「光标此刻在屏幕上的位置」：浮窗自身的鼠标事件坐标是相对窗口的，
+/// 窗口跟着光标移动后相对坐标几乎不变，无法据此累计位移。全局监听在处理鼠标事件时
+/// 顺手把最新位置写进来，供浮窗拖动时读取（仅浮窗打开期间更新）。
+#[derive(Clone, Default)]
+pub struct CursorTracker {
+    pos: Arc<Mutex<Option<(f64, f64)>>>,
+}
+
+impl CursorTracker {
+    pub(crate) fn set(&self, x: f64, y: f64) {
+        *self
+            .pos
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((x, y));
+    }
+
+    /// 最近一次全局鼠标事件的位置；浮窗打开后尚未收到鼠标事件时为 `None`。
+    pub fn get(&self) -> Option<(f64, f64)> {
+        *self
+            .pos
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
 /// 浮窗打开期间的全局输入通知，界面线程据此收起浮窗。
 ///
 /// Windows 下浮窗是不激活窗口（显示与点击都不抢源窗口焦点），收不到普通窗口的「失焦」，
@@ -177,6 +204,8 @@ pub struct SelectionListener {
     /// 是否转发 [`InputNotice`]（浮窗打开时开启）：浮窗关闭时不转发输入通知，
     /// 避免每次按键 / 点击都无谓地唤醒界面线程。
     watching: Arc<AtomicBool>,
+    /// 全局光标最新位置，浮窗拖动窗口时读取。
+    cursor: CursorTracker,
 }
 
 impl SelectionListener {
@@ -192,6 +221,8 @@ impl SelectionListener {
         let detector = Mutex::new(DragDetector::new());
         let watching = Arc::new(AtomicBool::new(false));
         let hook_watching = Arc::clone(&watching);
+        let cursor = CursorTracker::default();
+        let hook_cursor = cursor.clone();
 
         let hook = Hook::new();
         hook.run_async(move |event: &Event| {
@@ -208,6 +239,14 @@ impl SelectionListener {
                 return;
             }
             let Some(mouse) = &event.mouse else { return };
+            if watching
+                && matches!(
+                    event.event_type,
+                    EventType::MousePressed | EventType::MouseDragged | EventType::MouseMoved
+                )
+            {
+                hook_cursor.set(mouse.x, mouse.y);
+            }
             let mut detector = detector
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -247,7 +286,13 @@ impl SelectionListener {
             rx,
             notices,
             watching,
+            cursor,
         })
+    }
+
+    /// 全局光标位置追踪器（浮窗绘制时读取光标位置以拖动窗口）。
+    pub fn cursor_tracker(&self) -> CursorTracker {
+        self.cursor.clone()
     }
 
     /// 取出自上次调用以来完成的划选（非阻塞）。
@@ -321,6 +366,15 @@ mod tests {
         d.drag(4.0, 0.0);
         d.drag(6.0, 0.0);
         assert!(d.release(6.0, 0.0).is_some());
+    }
+
+    #[test]
+    fn cursor_tracker_keeps_latest_position() {
+        let tracker = CursorTracker::default();
+        assert_eq!(tracker.get(), None);
+        tracker.set(10.0, 20.0);
+        tracker.set(30.0, 40.0);
+        assert_eq!(tracker.get(), Some((30.0, 40.0)));
     }
 
     #[test]

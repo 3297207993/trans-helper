@@ -317,19 +317,19 @@ impl App {
     }
 
     /// 屏幕坐标是否落在划词浮窗上（Windows 按窗口命中测试，其他平台按浮窗矩形近似）。
+    ///
+    /// 从拖动柄开始拖动时窗口会立刻跟着光标移动，全局监听报告的那次「按下」通知可能
+    /// 晚于窗口移动才被处理；这种按下按记录下的按下点判断，避免把拖动误判成点在外面。
     fn is_popup_point(&self, ctx: &egui::Context, x: f64, y: f64) -> bool {
+        let Some(popup) = &self.popup else {
+            return false;
+        };
+        let point = popup::screen_to_logical(ctx, x, y);
         #[cfg(windows)]
-        {
-            let _ = ctx;
-            popup::is_popup_at(x, y)
-        }
+        let inside_now = popup::is_popup_at(x, y);
         #[cfg(not(windows))]
-        {
-            let point = popup::screen_to_logical(ctx, x, y);
-            self.popup
-                .as_ref()
-                .is_some_and(|popup| popup.hit_rect().contains(point))
-        }
+        let inside_now = popup.hit_rect().contains(point);
+        popup.press_on_popup(point, inside_now)
     }
 
     /// 在后台翻译浮窗原文，结果通过通道送回 `App::logic`。
@@ -452,10 +452,16 @@ impl App {
         match &self.popup {
             Some(popup) => {
                 let view = Arc::clone(&popup.view);
+                // 拖动浮窗时读取全局光标位置；没有全局监听（极少数降级情况）时为空追踪器，拖动不生效
+                let cursor = self
+                    .selection
+                    .as_ref()
+                    .map(SelectionListener::cursor_tracker)
+                    .unwrap_or_default();
                 ctx.show_viewport_deferred(
                     popup::viewport_id(),
                     popup.viewport_builder(),
-                    move |ui, _class| popup::draw(ui, &view),
+                    move |ui, _class| popup::draw(ui, &view, &cursor),
                 );
             }
             None => {

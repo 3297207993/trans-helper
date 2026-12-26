@@ -181,6 +181,40 @@ pub fn anchors_near_cursor(ctx: &egui::Context, x: f64, y: f64, card_size: Vec2)
     )
 }
 
+/// 拖动浮窗时由全局光标位置（与 `monio` 报告的单位一致）计算浮窗左上角的新位置（逻辑点）。
+///
+/// `grab_offset` 是按下点在浮窗内的位置（逻辑点），拖动全程保持不变；
+/// `start_pp` 是按下时视口的缩放系数（Windows 下把按下点的逻辑偏移换算为物理像素）。
+/// 窗口跟着光标移动后，浮窗自己的鼠标坐标是相对窗口的，无法累计位移，因此用全局光标算绝对位置。
+pub fn dragged_anchor(
+    ctx: &egui::Context,
+    cursor: (f64, f64),
+    grab_offset: Vec2,
+    start_pp: f32,
+) -> Pos2 {
+    #[cfg(windows)]
+    {
+        // `monio` 报告物理像素；窗口位置是逻辑点，winit 移动窗口时按窗口当前缩放换算回
+        // 物理像素，所以这里也按当前像素密度换算并减去按下点相对窗口的物理偏移，
+        // 窗口跨显示器导致 DPI 变化时位移仍然一致。
+        let pp = ctx.pixels_per_point().max(f32::EPSILON) as f64;
+        let offset_x = grab_offset.x as f64 * start_pp as f64;
+        let offset_y = grab_offset.y as f64 * start_pp as f64;
+        pos2(
+            ((cursor.0 - offset_x) / pp) as f32,
+            ((cursor.1 - offset_y) / pp) as f32,
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (ctx, start_pp);
+        pos2(
+            cursor.0 as f32 - grab_offset.x,
+            cursor.1 as f32 - grab_offset.y,
+        )
+    }
+}
+
 /// 屏幕坐标 → egui 逻辑点（非 Windows 平台判断自身窗口矩形时使用）。
 pub fn screen_to_logical(ctx: &egui::Context, x: f64, y: f64) -> Pos2 {
     cursor_and_work_area(ctx, x, y).0
@@ -303,5 +337,16 @@ mod tests {
         assert_eq!(bar.x, 1920.0 - BAR_SIZE.x);
         assert_eq!(bar.y, 1020.0 - BAR_SIZE.y - OFFSET.y);
         assert!(bar.y > card.y);
+    }
+
+    #[test]
+    fn dragged_anchor_keeps_grab_offset_from_cursor() {
+        let ctx = egui::Context::default();
+        let pp = ctx.pixels_per_point();
+        // 全局光标按 `monio` 的单位（Windows 为物理像素，其余平台为逻辑点）
+        let cursor = (150.0 * pp as f64, 80.0 * pp as f64);
+        let anchor = dragged_anchor(&ctx, cursor, vec2(50.0, 20.0), pp);
+        assert!((anchor.x - 100.0).abs() < 0.01, "anchor = {anchor:?}");
+        assert!((anchor.y - 60.0).abs() < 0.01, "anchor = {anchor:?}");
     }
 }
