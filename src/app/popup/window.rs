@@ -2,7 +2,7 @@
 
 use eframe::egui::{self, Pos2, Rect, Vec2, pos2, vec2};
 
-use super::{BAR_SIZE, CARD_SIZE, OFFSET, POPUP_TITLE};
+use super::{BAR_SIZE, OFFSET, POPUP_TITLE};
 
 /// 浮窗的公共视口配置：无边框、不可缩放、不进任务栏、置顶、初始隐藏。
 ///
@@ -172,11 +172,12 @@ fn place_in_work_area(cursor: Pos2, work: Rect, size: Vec2) -> Pos2 {
 }
 
 /// 光标附近工具条与翻译卡片的左上角位置（逻辑点），各自按自身尺寸避让屏幕边缘。
-pub fn anchors_near_cursor(ctx: &egui::Context, x: f64, y: f64) -> (Pos2, Pos2) {
+/// 翻译卡片的高度随原文行数变化，由 `card_size` 传入。
+pub fn anchors_near_cursor(ctx: &egui::Context, x: f64, y: f64, card_size: Vec2) -> (Pos2, Pos2) {
     let (cursor, work) = cursor_and_work_area(ctx, x, y);
     (
         place_in_work_area(cursor, work, BAR_SIZE),
-        place_in_work_area(cursor, work, CARD_SIZE),
+        place_in_work_area(cursor, work, card_size),
     )
 }
 
@@ -251,37 +252,44 @@ fn cursor_and_work_area(ctx: &egui::Context, x: f64, y: f64) -> (Pos2, Rect) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::popup::CARD_WIDTH;
+
+    fn test_card_size() -> Vec2 {
+        vec2(CARD_WIDTH, 260.0)
+    }
 
     #[test]
     fn popup_placed_below_right_of_cursor() {
         let work = Rect::from_min_max(pos2(0.0, 0.0), pos2(1920.0, 1040.0));
-        let pos = place_in_work_area(pos2(200.0, 200.0), work, CARD_SIZE);
+        let pos = place_in_work_area(pos2(200.0, 200.0), work, test_card_size());
         assert_eq!(pos, pos2(200.0 + OFFSET.x, 200.0 + OFFSET.y));
     }
 
     #[test]
     fn popup_flips_left_and_up_near_screen_edges() {
         let work = Rect::from_min_max(pos2(0.0, 0.0), pos2(1920.0, 1040.0));
+        let card_size = test_card_size();
         // 右下角：向右、向下都放不下 → 翻到光标左侧和上方
         let cursor = pos2(1900.0, 1020.0);
-        let pos = place_in_work_area(cursor, work, CARD_SIZE);
-        assert_eq!(pos.x, 1920.0 - CARD_SIZE.x);
-        assert_eq!(pos.y, 1020.0 - CARD_SIZE.y - OFFSET.y);
-        assert!(pos.x + CARD_SIZE.x <= work.max.x);
-        assert!(pos.y + CARD_SIZE.y <= work.max.y);
+        let pos = place_in_work_area(cursor, work, card_size);
+        assert_eq!(pos.x, 1920.0 - card_size.x);
+        assert_eq!(pos.y, 1020.0 - card_size.y - OFFSET.y);
+        assert!(pos.x + card_size.x <= work.max.x);
+        assert!(pos.y + card_size.y <= work.max.y);
 
         // 左上角：光标贴近甚至略超出工作区左/上边界时，夹回工作区内
-        let pos = place_in_work_area(pos2(2.0, 2.0), work, CARD_SIZE);
+        let pos = place_in_work_area(pos2(2.0, 2.0), work, card_size);
         assert_eq!(pos, pos2(2.0 + OFFSET.x, 2.0 + OFFSET.y));
-        let pos = place_in_work_area(pos2(-50.0, -50.0), work, CARD_SIZE);
+        let pos = place_in_work_area(pos2(-50.0, -50.0), work, card_size);
         assert_eq!(pos, work.min);
     }
 
     #[test]
     fn popup_clamped_into_secondary_monitor_work_area() {
         let work = Rect::from_min_max(pos2(1920.0, 0.0), pos2(3840.0, 1000.0));
-        let pos = place_in_work_area(pos2(3830.0, 10.0), work, CARD_SIZE);
-        assert!(pos.x >= work.min.x && pos.x + CARD_SIZE.x <= work.max.x);
+        let card_size = test_card_size();
+        let pos = place_in_work_area(pos2(3830.0, 10.0), work, card_size);
+        assert!(pos.x >= work.min.x && pos.x + card_size.x <= work.max.x);
         assert!(pos.y >= work.min.y);
     }
 
@@ -290,7 +298,7 @@ mod tests {
         let work = Rect::from_min_max(pos2(0.0, 0.0), pos2(1920.0, 1040.0));
         let cursor = pos2(1900.0, 1020.0);
         let bar = place_in_work_area(cursor, work, BAR_SIZE);
-        let card = place_in_work_area(cursor, work, CARD_SIZE);
+        let card = place_in_work_area(cursor, work, test_card_size());
         // 工具条矮，翻到光标上方时紧贴光标；不会像卡片那样被顶到很高的位置
         assert_eq!(bar.x, 1920.0 - BAR_SIZE.x);
         assert_eq!(bar.y, 1020.0 - BAR_SIZE.y - OFFSET.y);

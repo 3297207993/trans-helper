@@ -14,6 +14,7 @@ mod bar;
 mod card;
 mod window;
 
+pub use card::card_size;
 #[cfg(windows)]
 pub use window::is_popup_at;
 pub use window::{anchors_near_cursor, hidden_builder, prepare_window, screen_to_logical};
@@ -28,8 +29,8 @@ use super::theme::Palette;
 
 /// 浮窗标题；Windows 下也用于按标题找回隐藏创建的浮窗。
 const POPUP_TITLE: &str = "trans-helper 划词翻译";
-/// 翻译卡片尺寸（逻辑点）。
-pub const CARD_SIZE: Vec2 = vec2(400.0, 260.0);
+/// 翻译卡片宽度（逻辑点）；高度随原文行数变化，见 [`card_size`]。
+pub const CARD_WIDTH: f32 = 400.0;
 /// 工具条尺寸（逻辑点）：按钮按实际字宽居中排布，宽度留少量余量。
 pub const BAR_SIZE: Vec2 = vec2(304.0, 46.0);
 /// 「已复制」提示的保留时长。
@@ -40,7 +41,6 @@ const OFFSET: Vec2 = vec2(14.0, 18.0);
 const PAD_X: f32 = 16.0;
 const PAD_Y: f32 = 12.0;
 const HEADER_H: f32 = 22.0;
-const SOURCE_H: f32 = 54.0;
 const FOOTER_H: f32 = 30.0;
 const GAP_S: f32 = 8.0;
 const GAP_L: f32 = 12.0;
@@ -101,6 +101,8 @@ pub struct PopupHandle {
     pub bar_anchor: Pos2,
     /// 翻译卡片阶段左上角位置（逻辑点）。
     pub card_anchor: Pos2,
+    /// 翻译卡片尺寸（逻辑点）：宽度固定，高度按原文换行后的内容计算。
+    pub card_size: Vec2,
     /// 打开这个浮窗时的划词代数，用于匹配后台翻译结果。
     pub generation: u64,
 }
@@ -112,6 +114,7 @@ impl PopupHandle {
         target: Lang,
         bar_anchor: Pos2,
         card_anchor: Pos2,
+        card_size: Vec2,
         generation: u64,
     ) -> Self {
         let popup = Popup {
@@ -128,6 +131,7 @@ impl PopupHandle {
             view: Arc::new(Mutex::new(popup)),
             bar_anchor,
             card_anchor,
+            card_size,
             generation,
         }
     }
@@ -141,7 +145,7 @@ impl PopupHandle {
     pub fn viewport_builder(&self) -> egui::ViewportBuilder {
         let (anchor, size) = match self.lock().stage {
             Stage::Bar => (self.bar_anchor, BAR_SIZE),
-            Stage::Card => (self.card_anchor, CARD_SIZE),
+            Stage::Card => (self.card_anchor, self.card_size),
         };
         window::builder_at(anchor, size)
     }
@@ -150,7 +154,7 @@ impl PopupHandle {
     pub fn rect(&self) -> Rect {
         match self.lock().stage {
             Stage::Bar => Rect::from_min_size(self.bar_anchor, BAR_SIZE),
-            Stage::Card => Rect::from_min_size(self.card_anchor, CARD_SIZE),
+            Stage::Card => Rect::from_min_size(self.card_anchor, self.card_size),
         }
     }
 
@@ -161,7 +165,7 @@ impl PopupHandle {
     #[cfg(not(windows))]
     pub fn hit_rect(&self) -> Rect {
         Rect::from_min_size(self.bar_anchor, BAR_SIZE)
-            .union(Rect::from_min_size(self.card_anchor, CARD_SIZE))
+            .union(Rect::from_min_size(self.card_anchor, self.card_size))
     }
 }
 
@@ -317,12 +321,14 @@ mod tests {
 
     #[test]
     fn popup_handle_switches_geometry_with_stage() {
+        let card_size = vec2(CARD_WIDTH, 241.0);
         let handle = PopupHandle::new(
             false,
             "hello".to_owned(),
             Lang::ZhHans,
             pos2(10.0, 20.0),
             pos2(30.0, 40.0),
+            card_size,
             1,
         );
         assert_eq!(handle.lock().stage, Stage::Bar);
@@ -333,7 +339,7 @@ mod tests {
         handle.lock().stage = Stage::Card;
         assert_eq!(
             handle.rect(),
-            Rect::from_min_size(pos2(30.0, 40.0), CARD_SIZE)
+            Rect::from_min_size(pos2(30.0, 40.0), card_size)
         );
     }
 }

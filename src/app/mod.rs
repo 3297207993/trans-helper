@@ -271,7 +271,8 @@ impl App {
             self.main.target(),
             self.main.translator().supported_languages(),
         );
-        let (bar_anchor, card_anchor) = popup::anchors_near_cursor(ctx, sel.x, sel.y);
+        let card_size = popup::card_size(ctx, &text);
+        let (bar_anchor, card_anchor) = popup::anchors_near_cursor(ctx, sel.x, sel.y, card_size);
         let generation = self.selection_gen;
         self.popup = Some(PopupHandle::new(
             self.dark,
@@ -279,6 +280,7 @@ impl App {
             target,
             bar_anchor,
             card_anchor,
+            card_size,
             generation,
         ));
         // 浮窗打开期间开启输入通知：点击浮窗外、或在源窗口开始键入时收起浮窗
