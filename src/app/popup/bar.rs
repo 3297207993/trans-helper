@@ -7,7 +7,7 @@ use std::time::Instant;
 
 use eframe::egui::{self, Color32, Painter, Pos2, Rect, Response, Shadow, Stroke, Ui, pos2, vec2};
 
-use super::{Action, COPIED_FEEDBACK, Popup, Stage, drag_grip, mix, request};
+use super::{Action, COPIED_FEEDBACK, GripDots, Popup, Stage, drag_grip, mix, request};
 use crate::app::theme::{Palette, bold_font};
 use crate::app::widgets::{
     button_response, hover_press, paint_check_icon, paint_copy_icon, paint_open_icon,
@@ -160,7 +160,7 @@ pub(super) fn draw_bar(ui: &mut Ui, ctx: &egui::Context, popup: &mut Popup, p: &
         pos2(full.left() + BAR_GRIP_PAD, top),
         vec2(BAR_GRIP_W, BAR_BTN_H),
     );
-    let dragging = drag_grip(ui, grip_rect, "bar", p);
+    let dragging = drag_grip(ui, grip_rect, "bar", p, GripDots::Vertical);
 
     // 按实际字宽计算按钮宽度；复制按钮按「已复制」预留，切换状态时宽度不变
     let translate_w = BAR_BTN_PAD_PRIMARY * 2.0 + BAR_ICON + BAR_ICON_GAP + text_w("翻译");

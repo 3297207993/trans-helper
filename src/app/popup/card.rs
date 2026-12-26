@@ -10,8 +10,8 @@ use eframe::egui::{
 use trans_helper::Lang;
 
 use super::{
-    Action, CARD_WIDTH, COPIED_FEEDBACK, FOOTER_H, GAP_L, GAP_S, HEADER_H, PAD_X, PAD_Y, Popup,
-    State, drag_grip, request,
+    Action, CARD_WIDTH, COPIED_FEEDBACK, FOOTER_H, GAP_L, GAP_S, GripDots, HEADER_H, PAD_X, PAD_Y,
+    Popup, State, drag_grip, request,
 };
 use crate::app::lang_label;
 use crate::app::theme::{Palette, bold_font};
@@ -26,8 +26,8 @@ const SOURCE_MAX_LINES: f32 = 6.0;
 const SOURCE_SCROLL_RESERVE: f32 = 10.0;
 /// 译文区固定高度（逻辑点）；译文超出后只在译文区内滚动，不改变卡片高度。
 const TRANS_H: f32 = 102.0;
-/// 标题栏左侧拖动柄与标题文字之间的间距（逻辑点）。
-const HEADER_GRIP_GAP: f32 = 6.0;
+/// 标题栏顶部中央拖动柄的交互区域尺寸（逻辑点）。
+const HEADER_GRIP_W: f32 = 44.0;
 
 /// 给定原文时的翻译卡片尺寸（逻辑点）。
 ///
@@ -134,18 +134,14 @@ fn draw_header(
     p: &Palette,
 ) -> (f32, bool) {
     let header = Rect::from_min_size(inner.min, vec2(inner.width(), HEADER_H));
-    // 标题栏左侧的拖动柄：按住它可移动卡片
-    let grip_rect = Rect::from_min_size(header.min, vec2(HEADER_H, HEADER_H));
-    let dragging = drag_grip(ui, grip_rect, "card", p);
+    // 顶部中央的拖动柄：按住它可移动卡片
+    let grip_rect = Rect::from_center_size(header.center(), vec2(HEADER_GRIP_W, HEADER_H));
+    let dragging = drag_grip(ui, grip_rect, "card", p, GripDots::Horizontal);
 
-    let text_rect = Rect::from_min_max(
-        pos2(grip_rect.right() + HEADER_GRIP_GAP, header.top()),
-        pos2(inner.right() - HEADER_H, header.bottom()),
-    );
     let mut header_ui = ui.new_child(
         egui::UiBuilder::new()
             .id_salt("popup_header")
-            .max_rect(text_rect)
+            .max_rect(header)
             .layout(Layout::left_to_right(Align::Center)),
     );
     header_ui.label(

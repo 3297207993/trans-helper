@@ -276,10 +276,25 @@ pub(super) fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
     )
 }
 
+/// 拖动柄点阵的排列方向。
+#[derive(Clone, Copy)]
+pub(super) enum GripDots {
+    /// 2 列 × 3 行（竖排，工具条左侧）
+    Vertical,
+    /// 3 列 × 2 行（横排，翻译卡片顶部中央）
+    Horizontal,
+}
+
 /// 浮窗的拖动柄：按住它拖动可移动整个窗口，返回本帧是否正被左键按住拖动。
 ///
 /// 只感知拖动、不感知点击，因此按下即开始跟手拖动（没有拖动阈值），也不会与按钮点击冲突。
-pub(super) fn drag_grip(ui: &mut Ui, rect: Rect, id_salt: &str, p: &Palette) -> bool {
+pub(super) fn drag_grip(
+    ui: &mut Ui,
+    rect: Rect,
+    id_salt: &str,
+    p: &Palette,
+    dots: GripDots,
+) -> bool {
     let response = ui
         .interact(
             rect,
@@ -297,16 +312,20 @@ pub(super) fn drag_grip(ui: &mut Ui, rect: Rect, id_salt: &str, p: &Palette) -> 
     };
     painter.rect_filled(rect, 8.0, bg);
 
-    // 2 列 × 3 行的点阵，作为可拖动柄的视觉提示
+    // 点阵作为可拖动柄的视觉提示
     let dot = if pressed {
         p.accent_text
     } else {
         mix(p.muted, p.ink_soft, t)
     };
+    let (xs, ys): (&[f32], &[f32]) = match dots {
+        GripDots::Vertical => (&[-2.6, 2.6], &[-4.2, 0.0, 4.2]),
+        GripDots::Horizontal => (&[-5.2, 0.0, 5.2], &[-2.1, 2.1]),
+    };
     let center = rect.center();
-    for row in [-1.0_f32, 0.0, 1.0] {
-        for col in [-2.6_f32, 2.6] {
-            painter.circle_filled(center + vec2(col, row * 4.2), 1.4, dot);
+    for &y in ys {
+        for &x in xs {
+            painter.circle_filled(center + vec2(x, y), 1.4, dot);
         }
     }
     response.dragged_by(PointerButton::Primary)
@@ -743,12 +762,12 @@ mod tests {
             };
             ctx.run_ui(input, |ui| draw(ui, &view, &cursor))
         };
-        // 在标题栏左侧的拖动柄上按下，拖动（-20, +15）
-        let press = pos2(27.0, 23.0);
+        // 在顶部中央的拖动柄上按下，拖动（-20, +15）
+        let press = pos2(200.0, 23.0);
         let pp = ctx.pixels_per_point() as f64;
         frame(0.0, vec![egui::Event::PointerMoved(press)]);
         cursor.set(
-            (card_anchor.x as f64 + 27.0) * pp,
+            (card_anchor.x as f64 + 200.0) * pp,
             (card_anchor.y as f64 + 23.0) * pp,
         );
         frame(
@@ -761,10 +780,10 @@ mod tests {
             }],
         );
         cursor.set(
-            (card_anchor.x as f64 + 27.0 - 20.0) * pp,
+            (card_anchor.x as f64 + 200.0 - 20.0) * pp,
             (card_anchor.y as f64 + 23.0 + 15.0) * pp,
         );
-        frame(0.15, vec![egui::Event::PointerMoved(pos2(7.0, 38.0))]);
+        frame(0.15, vec![egui::Event::PointerMoved(pos2(180.0, 38.0))]);
 
         let moved = pos2(card_anchor.x - 20.0, card_anchor.y + 15.0);
         let view = handle.lock();
