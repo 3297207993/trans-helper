@@ -170,9 +170,7 @@ impl MainWindow {
 
     /// 语言组合变化后，旧的译文与错误提示不再对应当前设置，清掉它们。
     fn invalidate_result(&mut self) {
-        if !self.output.is_empty() {
-            self.output.clear();
-        }
+        self.output.clear();
         self.copied_until = None;
         if matches!(self.status, Status::Failed(_)) {
             self.status = Status::Idle;
@@ -196,7 +194,6 @@ impl MainWindow {
         if !self.output.is_empty() {
             self.input = std::mem::take(&mut self.output);
         }
-        self.output.clear();
         self.status = Status::Idle;
         self.copied_until = None;
     }
@@ -268,27 +265,29 @@ impl MainWindow {
         );
         let panes_h = (footer_rect.top() - 12.0 - panes_top).max(120.0);
 
-        if narrow {
+        let (source_rect, target_rect) = if narrow {
             let card_gap = 12.0;
             let card_h = ((panes_h - card_gap) * 0.5).floor();
-            let top_rect = Rect::from_min_size(pos2(left, panes_top), vec2(content_w, card_h));
-            let bottom_rect = Rect::from_min_size(
-                pos2(left, panes_top + card_h + card_gap),
-                vec2(content_w, panes_h - card_h - card_gap),
-            );
-            self.source_card(ui, top_rect, &p, &ctx);
-            self.target_card(ui, bottom_rect, &p, &ctx);
+            (
+                Rect::from_min_size(pos2(left, panes_top), vec2(content_w, card_h)),
+                Rect::from_min_size(
+                    pos2(left, panes_top + card_h + card_gap),
+                    vec2(content_w, panes_h - card_h - card_gap),
+                ),
+            )
         } else {
             let card_gap = 14.0;
             let card_w = ((content_w - card_gap) * 0.5).floor();
-            let left_rect = Rect::from_min_size(pos2(left, panes_top), vec2(card_w, panes_h));
-            let right_rect = Rect::from_min_size(
-                pos2(left + card_w + card_gap, panes_top),
-                vec2(content_w - card_w - card_gap, panes_h),
-            );
-            self.source_card(ui, left_rect, &p, &ctx);
-            self.target_card(ui, right_rect, &p, &ctx);
-        }
+            (
+                Rect::from_min_size(pos2(left, panes_top), vec2(card_w, panes_h)),
+                Rect::from_min_size(
+                    pos2(left + card_w + card_gap, panes_top),
+                    vec2(content_w - card_w - card_gap, panes_h),
+                ),
+            )
+        };
+        self.source_card(ui, source_rect, &p, &ctx);
+        self.target_card(ui, target_rect, &p, &ctx);
 
         self.footer(ui, footer_rect, &p);
         MainAction::None
@@ -422,37 +421,19 @@ impl MainWindow {
             }
 
             let body = ui.available_rect_before_wrap();
-            let mut body_ui = ui.new_child(
-                egui::UiBuilder::new()
-                    .id_salt("source_body")
-                    .max_rect(body)
-                    .layout(Layout::top_down(Align::Min)),
-            );
-
-            let mut layouter = body_layouter(p);
             let hint = egui::RichText::new("在这里输入或粘贴要翻译的文字…")
                 .size(17.0)
                 .line_height(Some(28.0))
                 .color(p.muted);
-
-            let scroll = egui::ScrollArea::vertical()
-                .id_salt("source_scroll")
-                .max_height(body.height())
-                .auto_shrink([false, false])
-                .show(&mut body_ui, |ui| {
-                    let edit = egui::TextEdit::multiline(&mut self.input)
-                        .id(egui::Id::new(INPUT_ID))
-                        .frame(egui::Frame::new())
-                        .margin(egui::Margin::ZERO)
-                        .desired_width(f32::INFINITY)
-                        .min_size(vec2(body.width(), body.height()))
-                        .hint_text(hint)
-                        .font(FontId::proportional(17.0))
-                        .text_color(p.ink)
-                        .layouter(&mut layouter);
-                    ui.add(edit)
-                });
-            changed = scroll.inner.changed();
+            changed = text_body(
+                ui,
+                body,
+                "source",
+                egui::Id::new(INPUT_ID),
+                &mut self.input,
+                Some(hint),
+                p,
+            );
         });
 
         if clear_clicked {
@@ -479,23 +460,18 @@ impl MainWindow {
         let detail = lang_label(self.target);
         let action = if self.output.is_empty() {
             None
-        } else if copied {
-            Some((
-                "copy_output",
-                CardAction {
-                    label: "已复制",
-                    icon: ChipIcon::Check,
-                    variant: ChipVariant::Done,
-                    enabled: true,
-                },
-            ))
         } else {
+            let (label, icon, variant) = if copied {
+                ("已复制", ChipIcon::Check, ChipVariant::Done)
+            } else {
+                ("复制", ChipIcon::Copy, ChipVariant::Accent)
+            };
             Some((
                 "copy_output",
                 CardAction {
-                    label: "复制",
-                    icon: ChipIcon::Copy,
-                    variant: ChipVariant::Accent,
+                    label,
+                    icon,
+                    variant,
                     enabled: true,
                 },
             ))
@@ -525,32 +501,17 @@ impl MainWindow {
                 return;
             }
 
-            let mut body_ui = ui.new_child(
-                egui::UiBuilder::new()
-                    .id_salt("target_body")
-                    .max_rect(body)
-                    .layout(Layout::top_down(Align::Min)),
-            );
-            let mut layouter = body_layouter(p);
-
             // 以只读方式传入译文：可选中、可复制，但不能编辑
             let mut output_text = self.output.as_str();
-            egui::ScrollArea::vertical()
-                .id_salt("output_scroll")
-                .max_height(body.height())
-                .auto_shrink([false, false])
-                .show(&mut body_ui, |ui| {
-                    let edit = egui::TextEdit::multiline(&mut output_text)
-                        .id(egui::Id::new(OUTPUT_ID))
-                        .frame(egui::Frame::new())
-                        .margin(egui::Margin::ZERO)
-                        .desired_width(f32::INFINITY)
-                        .min_size(vec2(body.width(), body.height()))
-                        .font(FontId::proportional(17.0))
-                        .text_color(p.ink)
-                        .layouter(&mut layouter);
-                    ui.add(edit)
-                });
+            text_body(
+                ui,
+                body,
+                "target",
+                egui::Id::new(OUTPUT_ID),
+                &mut output_text,
+                None,
+                p,
+            );
         });
 
         if copy_clicked {
@@ -570,6 +531,47 @@ impl MainWindow {
         };
         widgets::footer(ui, rect, p, tone, &text, self.is_translating());
     }
+}
+
+/// 在卡片正文区放一个撑满区域、可滚动的多行编辑框，返回文本是否被修改。
+///
+/// `name` 用来生成子 Ui（`{name}_body`）与滚动区（`{name}_scroll`）的稳定 ID。
+fn text_body(
+    ui: &mut egui::Ui,
+    body: Rect,
+    name: &str,
+    text_id: egui::Id,
+    text: &mut dyn egui::TextBuffer,
+    hint: Option<egui::RichText>,
+    p: &Palette,
+) -> bool {
+    let mut body_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .id_salt(format!("{name}_body"))
+            .max_rect(body)
+            .layout(Layout::top_down(Align::Min)),
+    );
+    let mut layouter = body_layouter(p);
+    let scroll = egui::ScrollArea::vertical()
+        .id_salt(format!("{name}_scroll"))
+        .max_height(body.height())
+        .auto_shrink([false, false])
+        .show(&mut body_ui, |ui| {
+            let mut edit = egui::TextEdit::multiline(text)
+                .id(text_id)
+                .frame(egui::Frame::new())
+                .margin(egui::Margin::ZERO)
+                .desired_width(f32::INFINITY)
+                .min_size(vec2(body.width(), body.height()))
+                .font(FontId::proportional(17.0))
+                .text_color(p.ink)
+                .layouter(&mut layouter);
+            if let Some(hint) = hint {
+                edit = edit.hint_text(hint);
+            }
+            ui.add(edit)
+        });
+    scroll.inner.changed()
 }
 
 /// 正文编辑框的排版闭包：17px 正文、28px 行高。

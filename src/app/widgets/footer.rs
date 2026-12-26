@@ -3,11 +3,20 @@
 use std::sync::Arc;
 
 use eframe::egui::{
-    self, Align, FontId, Galley, Layout, Painter, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, pos2,
-    vec2,
+    self, Align, Color32, FontId, Galley, Layout, Painter, Pos2, Rect, Sense, Stroke, StrokeKind,
+    Ui, pos2, vec2,
 };
 
 use crate::app::theme::{Palette, bold_family};
+
+/// 键帽左右内边距（测量与绘制共用）。
+const KEY_PAD: f32 = 12.0;
+/// 快捷键各元素之间的间距。
+const HINT_GAP: f32 = 5.0;
+/// 快捷键提示与动作文字之间的间距。
+const LABEL_GAP: f32 = 8.0;
+/// 键帽高度。
+const KEYCAP_H: f32 = 19.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Tone {
@@ -33,16 +42,14 @@ fn measure_shortcut_hint(ui: &Ui, p: &Palette) -> ShortcutHint {
     let plus = painter.layout_no_wrap("+".to_owned(), label_font.clone(), p.muted);
     let enter = painter.layout_no_wrap("Enter".to_owned(), key_font, p.ink_soft);
     let label = painter.layout_no_wrap("翻译".to_owned(), label_font, p.muted);
-    let key_pad = 12.0;
-    let gap = 5.0;
     let total = ctrl.size().x
-        + key_pad
-        + gap
+        + KEY_PAD
+        + HINT_GAP
         + plus.size().x
-        + gap
+        + HINT_GAP
         + enter.size().x
-        + key_pad
-        + 8.0
+        + KEY_PAD
+        + LABEL_GAP
         + label.size().x;
     ShortcutHint {
         ctrl,
@@ -54,8 +61,10 @@ fn measure_shortcut_hint(ui: &Ui, p: &Palette) -> ShortcutHint {
 }
 
 fn paint_keycap(painter: &Painter, x: f32, cy: f32, galley: Arc<Galley>, p: &Palette) -> f32 {
-    let pad = 12.0;
-    let rect = Rect::from_min_size(pos2(x, cy - 9.5), vec2(galley.size().x + pad, 19.0));
+    let rect = Rect::from_min_size(
+        pos2(x, cy - KEYCAP_H * 0.5),
+        vec2(galley.size().x + KEY_PAD, KEYCAP_H),
+    );
     painter.rect(
         rect,
         5.0,
@@ -75,22 +84,31 @@ fn paint_keycap(painter: &Painter, x: f32, cy: f32, galley: Arc<Galley>, p: &Pal
 }
 
 fn paint_shortcut_hint(painter: &Painter, right_center: Pos2, hint: &ShortcutHint, p: &Palette) {
-    let gap = 5.0;
     let mut x = right_center.x - hint.total;
     let y = right_center.y;
-    x = paint_keycap(painter, x, y, hint.ctrl.clone(), p) + gap;
+    x = paint_keycap(painter, x, y, hint.ctrl.clone(), p) + HINT_GAP;
     painter.galley(
         pos2(x, y - hint.plus.size().y * 0.5),
         hint.plus.clone(),
         p.muted,
     );
-    x += hint.plus.size().x + gap;
-    x = paint_keycap(painter, x, y, hint.enter.clone(), p) + 8.0;
+    x += hint.plus.size().x + HINT_GAP;
+    x = paint_keycap(painter, x, y, hint.enter.clone(), p) + LABEL_GAP;
     painter.galley(
         pos2(x, y - hint.label.size().y * 0.5),
         hint.label.clone(),
         p.muted,
     );
+}
+
+/// 状态色调对应的（指示点颜色, 文字颜色）。
+fn tone_colors(tone: Tone, p: &Palette) -> (Color32, Color32) {
+    match tone {
+        Tone::Neutral => (p.muted, p.muted),
+        Tone::Active => (p.accent, p.ink_soft),
+        Tone::Success => (p.success, p.ink_soft),
+        Tone::Danger => (p.danger, p.danger),
+    }
 }
 
 /// 底部状态栏：左侧状态点/加载器与提示文字，右侧键盘快捷键提示。
@@ -110,28 +128,17 @@ pub fn footer(ui: &mut Ui, rect: Rect, p: &Palette, tone: Tone, text: &str, busy
     left_ui.set_clip_rect(left_rect);
     left_ui.spacing_mut().item_spacing.x = 8.0;
 
+    let (dot_color, text_color) = tone_colors(tone, p);
     if busy {
         left_ui.add(egui::Spinner::new().size(13.0).color(p.accent_text));
     } else {
         let (dot_rect, _) = left_ui.allocate_exact_size(vec2(8.0, 18.0), Sense::hover());
-        let color = match tone {
-            Tone::Neutral => p.muted,
-            Tone::Active => p.accent,
-            Tone::Success => p.success,
-            Tone::Danger => p.danger,
-        };
         left_ui
             .painter()
-            .circle_filled(dot_rect.center(), 3.2, color);
+            .circle_filled(dot_rect.center(), 3.2, dot_color);
     }
 
-    let color = match tone {
-        Tone::Neutral => p.muted,
-        Tone::Active => p.ink_soft,
-        Tone::Success => p.ink_soft,
-        Tone::Danger => p.danger,
-    };
-    let label = egui::Label::new(egui::RichText::new(text).size(12.5).color(color))
+    let label = egui::Label::new(egui::RichText::new(text).size(12.5).color(text_color))
         .truncate()
         .show_tooltip_when_elided(true);
     left_ui.add(label);

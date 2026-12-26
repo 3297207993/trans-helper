@@ -1,13 +1,15 @@
 //! 语言选择器与下拉列表行（引擎列表也复用同一套行样式）。
 
 use eframe::egui::{
-    self, Align2, Color32, CursorIcon, FontId, Frame, Margin, Rect, Response, ScrollArea, Sense,
-    Shape, Stroke, StrokeKind, Ui, pos2, vec2,
+    self, Align2, Color32, CursorIcon, FontId, Rect, Response, ScrollArea, Sense, Stroke,
+    StrokeKind, Ui, pos2, vec2,
 };
 
+use super::interact::{button_response, hover_press, popup_frame};
+use super::paint::paint_chevron;
 use crate::app::theme::{Palette, bold_font};
 
-/// 语言下拉选择器。点击展开列表，返回本次新选中的值（未改变则返回 `None`）。
+/// 语言下拉选择器。点击展开列表，返回本次点选的项（没有点选任何项时返回 `None`）。
 #[allow(clippy::too_many_arguments)]
 pub fn language_picker<T: Copy + PartialEq>(
     ui: &mut Ui,
@@ -25,21 +27,10 @@ pub fn language_picker<T: Copy + PartialEq>(
     let popup_id = ui.make_persistent_id((id_salt, "popup"));
     let is_open = enabled && egui::Popup::is_id_open(&ctx, popup_id);
 
-    let sense = if enabled {
-        Sense::click()
-    } else {
-        Sense::hover()
-    };
-    let response = ui.interact(rect, ui.make_persistent_id((id_salt, "button")), sense);
-    let response = if enabled {
-        response.on_hover_cursor(CursorIcon::PointingHand)
-    } else {
-        response
-    };
+    let response = button_response(ui, rect, (id_salt, "button"), enabled);
 
     let painter = ui.painter().clone();
-    let hovered = enabled && response.hovered();
-    let pressed = enabled && response.is_pointer_button_down_on();
+    let (hovered, pressed) = hover_press(&response, enabled);
 
     let bg = if !enabled {
         Color32::TRANSPARENT
@@ -88,22 +79,14 @@ pub fn language_picker<T: Copy + PartialEq>(
     );
 
     // 右侧的小箭头，展开时朝上
-    let cx = rect.right() - 18.0;
-    let cy = rect.center().y - 1.0;
-    let chevron = if is_open {
-        vec![
-            pos2(cx - 4.0, cy + 2.0),
-            pos2(cx, cy - 2.0),
-            pos2(cx + 4.0, cy + 2.0),
-        ]
-    } else {
-        vec![
-            pos2(cx - 4.0, cy - 2.0),
-            pos2(cx, cy + 2.0),
-            pos2(cx + 4.0, cy - 2.0),
-        ]
-    };
-    painter.add(Shape::line(chevron, Stroke::new(1.6, secondary)));
+    paint_chevron(
+        &painter,
+        pos2(rect.right() - 18.0, rect.center().y - 1.0),
+        4.0,
+        2.0,
+        is_open,
+        Stroke::new(1.6, secondary),
+    );
 
     if !enabled {
         return None;
@@ -111,18 +94,13 @@ pub fn language_picker<T: Copy + PartialEq>(
 
     // 下拉列表
     let mut picked = None;
-    let popup_frame = Frame::new()
-        .fill(p.surface)
-        .stroke(Stroke::new(1.0, p.border_strong))
-        .corner_radius(14.0)
-        .shadow(p.popup_shadow())
-        .inner_margin(Margin::same(6));
+    let frame = popup_frame(p);
     let scroll_id = format!("{id_salt}_scroll");
     egui::Popup::menu(&response)
         .id(popup_id)
         .width(rect.width())
         .gap(6.0)
-        .frame(popup_frame)
+        .frame(frame)
         .show(|ui| {
             ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
             ScrollArea::vertical()

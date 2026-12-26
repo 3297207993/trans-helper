@@ -1,10 +1,12 @@
 //! 顶部品牌栏：品牌标记、主题切换与翻译引擎选择。
 
 use eframe::egui::{
-    self, Align2, Color32, CursorIcon, FontId, Frame, Margin, Painter, Pos2, Rect, Sense, Shadow,
-    Shape, Stroke, StrokeKind, Ui, pos2, vec2,
+    self, Align2, Color32, FontId, Painter, Pos2, Rect, Shadow, Shape, Stroke, StrokeKind, Ui,
+    pos2, vec2,
 };
 
+use super::interact::{button_response, hover_press, popup_frame};
+use super::paint::paint_chevron;
 use super::picker::lang_row;
 use crate::app::theme::{Palette, bold_font};
 
@@ -77,21 +79,15 @@ pub fn header(
 
     // 主题切换按钮
     let toggle_rect = Rect::from_center_size(pos2(rect.right() - 17.0, cy), vec2(34.0, 34.0));
-    let toggle = ui
-        .interact(
-            toggle_rect,
-            ui.make_persistent_id("theme_toggle"),
-            Sense::click(),
-        )
-        .on_hover_cursor(CursorIcon::PointingHand)
-        .on_hover_text(if p.dark {
-            "切换到浅色模式"
-        } else {
-            "切换到深色模式"
-        });
-    let (toggle_bg, toggle_fg) = if toggle.is_pointer_button_down_on() {
+    let toggle = button_response(ui, toggle_rect, "theme_toggle", true).on_hover_text(if p.dark {
+        "切换到浅色模式"
+    } else {
+        "切换到深色模式"
+    });
+    let (toggle_hovered, toggle_pressed) = hover_press(&toggle, true);
+    let (toggle_bg, toggle_fg) = if toggle_pressed {
         (p.accent_soft, p.accent_text)
-    } else if toggle.hovered() {
+    } else if toggle_hovered {
         (p.surface_hover, p.ink)
     } else {
         (Color32::TRANSPARENT, p.ink_soft)
@@ -117,22 +113,14 @@ pub fn header(
 
     let popup_id = ui.make_persistent_id("engine_picker_popup");
     let is_open = enabled && egui::Popup::is_id_open(ui.ctx(), popup_id);
-    let pill_sense = if enabled {
-        Sense::click()
-    } else {
-        Sense::hover()
-    };
-    let pill = ui.interact(pill_rect, ui.make_persistent_id("engine_pill"), pill_sense);
-    let pill = if enabled {
-        pill.on_hover_cursor(CursorIcon::PointingHand)
-    } else {
-        pill
-    };
-    let pill = pill.on_hover_text(if current_desc.is_empty() {
-        format!("当前翻译引擎：{current_label}")
-    } else {
-        format!("当前翻译引擎：{current_label}（{current_desc}）")
-    });
+    let pill = button_response(ui, pill_rect, "engine_pill", enabled).on_hover_text(
+        if current_desc.is_empty() {
+            format!("当前翻译引擎：{current_label}")
+        } else {
+            format!("当前翻译引擎：{current_label}（{current_desc}）")
+        },
+    );
+    let (pill_hovered, pill_pressed) = hover_press(&pill, enabled);
 
     let (pill_bg, pill_stroke, pill_fg) = if is_open {
         (
@@ -140,9 +128,9 @@ pub fn header(
             Stroke::new(1.0, p.accent.gamma_multiply(0.55)),
             p.accent_text,
         )
-    } else if enabled && pill.is_pointer_button_down_on() {
+    } else if pill_pressed {
         (p.surface_hover, Stroke::new(1.0, p.border), p.ink)
-    } else if enabled && pill.hovered() {
+    } else if pill_hovered {
         (p.surface_alt, Stroke::new(1.0, p.border_strong), p.ink)
     } else {
         (p.surface_alt, Stroke::new(1.0, p.border), p.ink_soft)
@@ -161,34 +149,23 @@ pub fn header(
         pill_fg,
     );
     let arrow_x = pill_rect.right() - 12.0;
-    let chevron = if is_open {
-        vec![
-            pos2(arrow_x - 3.5, cy + 2.0),
-            pos2(arrow_x, cy - 1.8),
-            pos2(arrow_x + 3.5, cy + 2.0),
-        ]
-    } else {
-        vec![
-            pos2(arrow_x - 3.5, cy - 1.8),
-            pos2(arrow_x, cy + 2.0),
-            pos2(arrow_x + 3.5, cy - 1.8),
-        ]
-    };
-    painter.add(Shape::line(chevron, Stroke::new(1.4, pill_fg)));
+    paint_chevron(
+        &painter,
+        pos2(arrow_x, cy),
+        3.5,
+        1.9,
+        is_open,
+        Stroke::new(1.4, pill_fg),
+    );
 
     let mut selected_engine = None;
     if enabled {
-        let popup_frame = Frame::new()
-            .fill(p.surface)
-            .stroke(Stroke::new(1.0, p.border_strong))
-            .corner_radius(14.0)
-            .shadow(p.popup_shadow())
-            .inner_margin(Margin::same(6));
+        let frame = popup_frame(p);
         egui::Popup::menu(&pill)
             .id(popup_id)
             .width(236.0)
             .gap(6.0)
-            .frame(popup_frame)
+            .frame(frame)
             .show(|ui| {
                 ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
                 for (index, &(label, tag, desc)) in engines.iter().enumerate() {

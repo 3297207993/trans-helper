@@ -341,32 +341,8 @@ impl App {
         };
         match action {
             popup::Action::Close => self.close_popup(ctx),
-            popup::Action::Translate => {
-                let request = self.popup.as_ref().map(|popup| {
-                    let mut view = popup.lock();
-                    view.state = popup::State::Pending;
-                    view.copied_until = None;
-                    (view.source.clone(), view.target)
-                });
-                if let Some((source, target)) = request {
-                    ctx.request_repaint_of(popup::viewport_id());
-                    self.request_popup_translate(ctx, source, target);
-                }
-            }
-            popup::Action::Retry => {
-                let pending = self.popup.as_ref().and_then(|popup| {
-                    let mut view = popup.lock();
-                    if matches!(view.state, popup::State::Pending) {
-                        return None;
-                    }
-                    view.state = popup::State::Pending;
-                    Some((view.source.clone(), view.target))
-                });
-                if let Some((source, target)) = pending {
-                    ctx.request_repaint_of(popup::viewport_id());
-                    self.request_popup_translate(ctx, source, target);
-                }
-            }
+            popup::Action::Translate => self.restart_popup_translation(ctx, false),
+            popup::Action::Retry => self.restart_popup_translation(ctx, true),
             popup::Action::OpenInMain => {
                 let Some((source, target)) = self.popup.as_ref().map(|popup| {
                     let view = popup.lock();
@@ -378,6 +354,25 @@ impl App {
                 self.open_in_main(ctx, source, target);
             }
         }
+    }
+
+    /// 让浮窗重新进入「翻译中」并发起后台翻译。
+    /// `skip_if_pending` 为 true 时（重试）已经在翻译中就不再重复发起。
+    fn restart_popup_translation(&mut self, ctx: &egui::Context, skip_if_pending: bool) {
+        let Some(popup) = &self.popup else {
+            return;
+        };
+        let (source, target) = {
+            let mut view = popup.lock();
+            if skip_if_pending && matches!(view.state, popup::State::Pending) {
+                return;
+            }
+            view.state = popup::State::Pending;
+            view.copied_until = None;
+            (view.source.clone(), view.target)
+        };
+        ctx.request_repaint_of(popup::viewport_id());
+        self.request_popup_translate(ctx, source, target);
     }
 
     /// 关闭浮窗。

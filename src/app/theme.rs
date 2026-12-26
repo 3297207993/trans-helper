@@ -7,8 +7,7 @@ use std::sync::Arc;
 
 use eframe::egui::{
     self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Margin, Shadow,
-    Stroke, TextStyle, Theme, ThemePreference, Visuals, style::ScrollStyle, style::Selection,
-    style::WidgetVisuals,
+    Stroke, TextStyle, Theme, Visuals, style::ScrollStyle, style::Selection, style::WidgetVisuals,
 };
 
 /// 加粗字体的自定义字体族名（拉丁与中文都走粗体字重）。
@@ -150,6 +149,11 @@ impl Palette {
     }
 }
 
+/// 依次尝试候选路径，返回第一个读取成功的字体文件内容。
+fn read_first(candidates: &[&str]) -> Option<Vec<u8>> {
+    candidates.iter().find_map(|path| std::fs::read(path).ok())
+}
+
 /// 安装字体：正文用系统中文字体，另建一个粗体字族给标题和按钮使用。
 pub fn install_fonts(ctx: &egui::Context) {
     const REGULAR_CANDIDATES: &[&str] = &[
@@ -177,9 +181,7 @@ pub fn install_fonts(ctx: &egui::Context) {
 
     let mut fonts = FontDefinitions::default();
 
-    let regular = REGULAR_CANDIDATES
-        .iter()
-        .find_map(|path| std::fs::read(path).ok());
+    let regular = read_first(REGULAR_CANDIDATES);
     match regular {
         Some(bytes) => {
             fonts
@@ -202,10 +204,7 @@ pub fn install_fonts(ctx: &egui::Context) {
     }
 
     let mut bold_stack = Vec::new();
-    if let Some(bytes) = BOLD_CANDIDATES
-        .iter()
-        .find_map(|path| std::fs::read(path).ok())
-    {
+    if let Some(bytes) = read_first(BOLD_CANDIDATES) {
         fonts
             .font_data
             .insert("cjk_bold".to_owned(), Arc::new(FontData::from_owned(bytes)));
@@ -262,10 +261,7 @@ pub fn install_style(ctx: &egui::Context) {
 pub fn apply_theme(ctx: &egui::Context, dark: bool) {
     let p = Palette::for_mode(dark);
     let theme = if dark { Theme::Dark } else { Theme::Light };
-    ctx.set_theme(match theme {
-        Theme::Dark => ThemePreference::Dark,
-        Theme::Light => ThemePreference::Light,
-    });
+    ctx.set_theme(theme);
 
     let mut v = if dark {
         Visuals::dark()
@@ -295,50 +291,19 @@ pub fn apply_theme(ctx: &egui::Context, dark: bool) {
     };
 
     let radius = CornerRadius::same(10);
-    v.widgets.noninteractive = WidgetVisuals {
-        bg_fill: p.surface,
-        weak_bg_fill: p.surface,
-        bg_stroke: Stroke::new(1.0, p.border),
-        fg_stroke: Stroke::new(1.0, p.ink),
+    let widget = |bg: Color32, stroke: Stroke, fg: Color32| WidgetVisuals {
+        bg_fill: bg,
+        weak_bg_fill: bg,
+        bg_stroke: stroke,
+        fg_stroke: Stroke::new(1.0, fg),
         corner_radius: radius,
         expansion: 0.0,
     };
-    v.widgets.inactive = WidgetVisuals {
-        bg_fill: p.surface_alt,
-        weak_bg_fill: p.surface_alt,
-        bg_stroke: Stroke::NONE,
-        fg_stroke: Stroke::new(1.0, p.ink),
-        corner_radius: radius,
-        expansion: 0.0,
-    };
-    v.widgets.hovered = WidgetVisuals {
-        bg_fill: p.surface_hover,
-        weak_bg_fill: p.surface_hover,
-        bg_stroke: Stroke::new(1.0, p.border_strong),
-        fg_stroke: Stroke::new(1.0, p.ink),
-        corner_radius: radius,
-        expansion: 0.0,
-    };
-    v.widgets.active = WidgetVisuals {
-        bg_fill: p.accent_soft,
-        weak_bg_fill: p.accent_soft,
-        bg_stroke: Stroke::new(1.0, p.accent),
-        fg_stroke: Stroke::new(1.0, p.ink),
-        corner_radius: radius,
-        expansion: 0.0,
-    };
-    v.widgets.open = WidgetVisuals {
-        bg_fill: p.accent_soft,
-        weak_bg_fill: p.accent_soft,
-        bg_stroke: Stroke::new(1.0, p.accent),
-        fg_stroke: Stroke::new(1.0, p.ink),
-        corner_radius: radius,
-        expansion: 0.0,
-    };
+    v.widgets.noninteractive = widget(p.surface, Stroke::new(1.0, p.border), p.ink);
+    v.widgets.inactive = widget(p.surface_alt, Stroke::NONE, p.ink);
+    v.widgets.hovered = widget(p.surface_hover, Stroke::new(1.0, p.border_strong), p.ink);
+    v.widgets.active = widget(p.accent_soft, Stroke::new(1.0, p.accent), p.ink);
+    v.widgets.open = widget(p.accent_soft, Stroke::new(1.0, p.accent), p.ink);
 
     ctx.set_visuals_of(theme, v);
-    // 弹层与滚动条跟随主题
-    ctx.style_mut_of(theme, |style| {
-        style.spacing.scroll = floating_scroll_style();
-    });
 }

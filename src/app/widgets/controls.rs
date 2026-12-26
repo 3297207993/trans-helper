@@ -3,11 +3,13 @@
 use std::time::Duration;
 
 use eframe::egui::{
-    Align2, Color32, CursorIcon, FontId, Painter, Pos2, Rect, Response, Sense, Shadow, Shape,
-    Stroke, StrokeKind, Ui, pos2, vec2,
+    Align2, Color32, FontId, Painter, Pos2, Rect, Response, Shadow, Stroke, StrokeKind, Ui, pos2,
 };
 
-use super::paint::{paint_spinner, paint_swap_glyph};
+use super::interact::{button_response, hover_press};
+use super::paint::{
+    paint_check_icon, paint_clear_icon, paint_copy_icon, paint_spinner, paint_swap_glyph,
+};
 use crate::app::theme::{Palette, bold_font};
 
 fn text_width(ui: &Ui, text: &str, font: FontId) -> f32 {
@@ -19,23 +21,15 @@ fn text_width(ui: &Ui, text: &str, font: FontId) -> f32 {
 
 /// 语言桥中央的圆形交换按钮。
 pub fn swap_button(ui: &mut Ui, rect: Rect, enabled: bool, p: &Palette) -> Response {
-    let sense = if enabled {
-        Sense::click()
-    } else {
-        Sense::hover()
-    };
-    let response = ui.interact(rect, ui.make_persistent_id("swap_button"), sense);
+    let response = button_response(ui, rect, "swap_button", enabled);
     let response = if enabled {
-        response
-            .on_hover_cursor(CursorIcon::PointingHand)
-            .on_hover_text("交换语言")
+        response.on_hover_text("交换语言")
     } else {
         response
     };
 
     let painter = ui.painter().clone();
-    let hovered = enabled && response.hovered();
-    let pressed = enabled && response.is_pointer_button_down_on();
+    let (hovered, pressed) = hover_press(&response, enabled);
 
     let (bg, fg) = if !enabled {
         (p.surface_alt, p.muted.gamma_multiply(0.65))
@@ -64,23 +58,15 @@ pub fn swap_button(ui: &mut Ui, rect: Rect, enabled: bool, p: &Palette) -> Respo
 /// 主翻译按钮：可用时强调色填充，翻译中显示旋转指示器，输入为空时弱化。
 pub fn primary_button(ui: &mut Ui, rect: Rect, enabled: bool, busy: bool, p: &Palette) -> Response {
     let interactive = enabled && !busy;
-    let sense = if interactive {
-        Sense::click()
-    } else {
-        Sense::hover()
-    };
-    let response = ui.interact(rect, ui.make_persistent_id("translate_button"), sense);
+    let response = button_response(ui, rect, "translate_button", interactive);
     let response = if interactive {
-        response
-            .on_hover_cursor(CursorIcon::PointingHand)
-            .on_hover_text("翻译（Ctrl + Enter）")
+        response.on_hover_text("翻译（Ctrl + Enter）")
     } else {
         response
     };
 
     let painter = ui.painter().clone();
-    let hovered = interactive && response.hovered();
-    let pressed = interactive && response.is_pointer_button_down_on();
+    let (hovered, pressed) = hover_press(&response, interactive);
 
     if busy {
         painter.rect_filled(rect, 14.0, p.accent);
@@ -183,42 +169,9 @@ pub(super) fn chip_width(ui: &Ui, label: &str) -> f32 {
 
 fn paint_chip_icon(painter: &Painter, center: Pos2, icon: ChipIcon, color: Color32, bg: Color32) {
     match icon {
-        ChipIcon::Copy => {
-            let back = Rect::from_min_size(pos2(center.x - 5.5, center.y - 5.5), vec2(8.0, 9.5));
-            let front = Rect::from_min_size(pos2(center.x - 2.5, center.y - 2.0), vec2(8.0, 9.5));
-            painter.rect_stroke(back, 2.0, Stroke::new(1.3, color), StrokeKind::Inside);
-            if bg != Color32::TRANSPARENT {
-                painter.rect_filled(front, 2.0, bg);
-            }
-            painter.rect_stroke(front, 2.0, Stroke::new(1.3, color), StrokeKind::Inside);
-        }
-        ChipIcon::Check => {
-            painter.add(Shape::line(
-                vec![
-                    pos2(center.x - 5.0, center.y + 0.5),
-                    pos2(center.x - 1.5, center.y + 4.0),
-                    pos2(center.x + 5.5, center.y - 4.5),
-                ],
-                Stroke::new(1.7, color),
-            ));
-        }
-        ChipIcon::Clear => {
-            let stroke = Stroke::new(1.6, color);
-            painter.line_segment(
-                [
-                    pos2(center.x - 4.2, center.y - 4.2),
-                    pos2(center.x + 4.2, center.y + 4.2),
-                ],
-                stroke,
-            );
-            painter.line_segment(
-                [
-                    pos2(center.x + 4.2, center.y - 4.2),
-                    pos2(center.x - 4.2, center.y + 4.2),
-                ],
-                stroke,
-            );
-        }
+        ChipIcon::Copy => paint_copy_icon(painter, center, color, bg),
+        ChipIcon::Check => paint_check_icon(painter, center, color),
+        ChipIcon::Clear => paint_clear_icon(painter, center, color),
     }
 }
 
@@ -230,21 +183,10 @@ pub(super) fn action_chip(
     action: CardAction<'_>,
     p: &Palette,
 ) -> Response {
-    let sense = if action.enabled {
-        Sense::click()
-    } else {
-        Sense::hover()
-    };
-    let response = ui.interact(rect, ui.make_persistent_id(("chip", id_salt)), sense);
-    let response = if action.enabled {
-        response.on_hover_cursor(CursorIcon::PointingHand)
-    } else {
-        response
-    };
+    let response = button_response(ui, rect, ("chip", id_salt), action.enabled);
 
     let painter = ui.painter().clone();
-    let hovered = action.enabled && response.hovered();
-    let pressed = action.enabled && response.is_pointer_button_down_on();
+    let (hovered, pressed) = hover_press(&response, action.enabled);
 
     let (bg, fg) = match action.variant {
         ChipVariant::Subtle => {
