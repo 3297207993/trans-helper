@@ -53,7 +53,8 @@ Drag to select text in any application; releasing the mouse translates it right 
    - The result is then automatically adjusted to a language supported by the current engine.
 5. **Thoughtful interaction details**:
    - The popup appears near the bottom-right of the cursor and automatically flips or clamps back into the current monitor's work area near screen edges; Windows supports multiple monitors and high-DPI scaling.
-   - Pressing `Esc`, clicking the close button, or moving focus away closes it automatically.
+   - Pressing `Esc`, clicking the close button, clicking outside the popup, or starting to type in the source window closes it automatically.
+   - On Windows and Linux/X11 the popup never steals focus from the source window when shown or clicked, so you can keep editing the selected text right after selecting it (on those platforms the popup closes on outside click / typing instead of on focus loss).
    - The popup is pre-created hidden at startup and simply moved into view on selection, so no new windows are created each time; on Windows, system transition animations are disabled for a snappier appearance.
    - The popup follows the main window's light / dark theme.
 

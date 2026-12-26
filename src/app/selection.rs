@@ -1,9 +1,11 @@
-//! 划词检测：监听全局鼠标事件，识别「按住左键拖动一段距离后松开」的划选动作。
+//! 划词检测：监听全局鼠标 / 键盘事件，识别「按住左键拖动一段距离后松开」的划选动作，
+//! 并在浮窗打开期间转发收起浮窗用的输入通知。
 //!
 //! 全局监听由 `monio` 完成（Windows 低层钩子 / macOS CGEventTap / Linux X11 XRecord）。
 //! 回调运行在系统钩子线程上，不能做耗时操作，因此这里只维护一个轻量状态机，
 //! 结果经通道送回界面线程，与 [`crate::app::tray`] 的 Sink 模式一致。
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
@@ -21,6 +23,18 @@ pub struct DragSelect {
     /// 松开位置（屏幕坐标，单位与 `monio` 报告的一致：Windows 为物理像素）。
     pub x: f64,
     pub y: f64,
+}
+
+/// 浮窗打开期间的全局输入通知，界面线程据此收起浮窗。
+///
+/// Windows 下浮窗是不激活窗口（显示与点击都不抢源窗口焦点），收不到普通窗口的「失焦」，
+/// 因此改由全局监听来判断何时收起：点击浮窗外、或在源窗口里开始键入时关闭浮窗。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum InputNotice {
+    /// 任意鼠标键按下（屏幕坐标，单位与 [`DragSelect`] 一致）。
+    Press { x: f64, y: f64 },
+    /// 按下了非修饰键（开始键入、按 Esc、Alt+Tab 等）。
+    Key,
 }
 
 /// 纯状态机：根据按下 / 拖动 / 松开事件判断是否构成一次划选。
@@ -124,6 +138,7 @@ pub fn is_own_window_at(x: f64, y: f64) -> bool {
 /// 划词回调与界面线程之间的中转站。
 struct Sink {
     tx: Mutex<Sender<DragSelect>>,
+    notices: Mutex<Sender<InputNotice>>,
     ctx: egui::Context,
 }
 
@@ -134,8 +149,21 @@ impl Sink {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .send(selection)
             .ok();
-        // 明确唤醒主视口：多视口下 `request_repaint` 只作用于当前视口，
-        // 而这里需要主窗口的 `App::logic` 运行（即使主窗口藏在托盘）。
+        self.wake();
+    }
+
+    fn notice(&self, notice: InputNotice) {
+        self.notices
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .send(notice)
+            .ok();
+        self.wake();
+    }
+
+    /// 明确唤醒主视口：多视口下 `request_repaint` 只作用于当前视口，
+    /// 而这里需要主窗口的 `App::logic` 运行（即使主窗口藏在托盘）。
+    fn wake(&self) {
         self.ctx.request_repaint_of(egui::ViewportId::ROOT);
     }
 }
@@ -145,20 +173,40 @@ pub struct SelectionListener {
     /// 必须持有，drop 时停止钩子。
     _hook: Hook,
     rx: Receiver<DragSelect>,
+    notices: Receiver<InputNotice>,
+    /// 是否转发 [`InputNotice`]（浮窗打开时开启）：浮窗关闭时不转发输入通知，
+    /// 避免每次按键 / 点击都无谓地唤醒界面线程。
+    watching: Arc<AtomicBool>,
 }
 
 impl SelectionListener {
     /// 启动划词监听。在任意线程上调用均可。
     pub fn new(ctx: &egui::Context) -> Result<Self, String> {
         let (tx, rx) = mpsc::channel();
+        let (notice_tx, notices) = mpsc::channel();
         let sink = Arc::new(Sink {
             tx: Mutex::new(tx),
+            notices: Mutex::new(notice_tx),
             ctx: ctx.clone(),
         });
         let detector = Mutex::new(DragDetector::new());
+        let watching = Arc::new(AtomicBool::new(false));
+        let hook_watching = Arc::clone(&watching);
 
         let hook = Hook::new();
         hook.run_async(move |event: &Event| {
+            let watching = hook_watching.load(Ordering::Relaxed);
+            if event.event_type == EventType::KeyPressed {
+                if watching
+                    && event
+                        .keyboard
+                        .as_ref()
+                        .is_some_and(|kb| !kb.key.is_modifier())
+                {
+                    sink.notice(InputNotice::Key);
+                }
+                return;
+            }
             let Some(mouse) = &event.mouse else { return };
             let mut detector = detector
                 .lock()
@@ -166,6 +214,22 @@ impl SelectionListener {
             match event.event_type {
                 EventType::MousePressed if mouse.button == Some(Button::Left) => {
                     detector.press(mouse.x, mouse.y);
+                    if watching {
+                        sink.notice(InputNotice::Press {
+                            x: mouse.x,
+                            y: mouse.y,
+                        });
+                    }
+                }
+                // 按下了其他鼠标键：本次操作不再是单纯的左键划选
+                EventType::MousePressed => {
+                    detector.reset();
+                    if watching {
+                        sink.notice(InputNotice::Press {
+                            x: mouse.x,
+                            y: mouse.y,
+                        });
+                    }
                 }
                 EventType::MouseDragged => detector.drag(mouse.x, mouse.y),
                 EventType::MouseReleased if mouse.button == Some(Button::Left) => {
@@ -173,19 +237,32 @@ impl SelectionListener {
                         sink.send(selection);
                     }
                 }
-                // 按下了其他鼠标键：本次操作不再是单纯的左键划选
-                EventType::MousePressed => detector.reset(),
                 _ => {}
             }
         })
         .map_err(|e| format!("启动划词监听失败：{e}"))?;
 
-        Ok(Self { _hook: hook, rx })
+        Ok(Self {
+            _hook: hook,
+            rx,
+            notices,
+            watching,
+        })
     }
 
     /// 取出自上次调用以来完成的划选（非阻塞）。
     pub fn poll(&self) -> Vec<DragSelect> {
         self.rx.try_iter().collect()
+    }
+
+    /// 取出自上次调用以来的输入通知（非阻塞）。
+    pub fn poll_notices(&self) -> Vec<InputNotice> {
+        self.notices.try_iter().collect()
+    }
+
+    /// 开启 / 关闭输入通知转发（浮窗打开时开启，关闭时关闭）。
+    pub fn set_watching(&self, watching: bool) {
+        self.watching.store(watching, Ordering::Relaxed);
     }
 }
 

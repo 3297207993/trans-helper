@@ -14,6 +14,8 @@ mod bar;
 mod card;
 mod window;
 
+#[cfg(windows)]
+pub use window::is_popup_at;
 pub use window::{anchors_near_cursor, hidden_builder, prepare_window, screen_to_logical};
 
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -85,6 +87,8 @@ pub struct Popup {
     /// 「已复制」提示的截止时间（工具条复制原文 / 卡片复制译文共用）。
     pub copied_until: Option<Instant>,
     /// 是否已经获得过焦点：避免窗口刚显示、焦点状态尚未到来时被「失焦关闭」误杀。
+    /// Windows 与 Linux/X11 下浮窗不会被激活，这个字段始终为 false，
+    /// 自动收起改由全局输入监听负责。
     pub seen_focus: bool,
     /// 视口回调产生、等待 `App::logic` 处理的动作。
     pub action: Option<Action>,
@@ -148,6 +152,16 @@ impl PopupHandle {
             Stage::Bar => Rect::from_min_size(self.bar_anchor, BAR_SIZE),
             Stage::Card => Rect::from_min_size(self.card_anchor, CARD_SIZE),
         }
+    }
+
+    /// 工具条与翻译卡片两个阶段窗口矩形的并集（非 Windows 平台判断点击是否落在浮窗上）。
+    ///
+    /// 点击「翻译」会让浮窗切换布局并移动位置；按下点可能按切换后的阶段矩形落在外侧，
+    /// 取并集避免把对浮窗自身的点击误判为点在浮窗外。
+    #[cfg(not(windows))]
+    pub fn hit_rect(&self) -> Rect {
+        Rect::from_min_size(self.bar_anchor, BAR_SIZE)
+            .union(Rect::from_min_size(self.card_anchor, CARD_SIZE))
     }
 }
 
@@ -218,7 +232,11 @@ pub fn draw(ui: &mut Ui, shared: &Arc<Mutex<Popup>>) {
         egui::StrokeKind::Inside,
     );
 
-    // 首次显示时主动获取焦点；获得过焦点后再失焦就关闭
+    // Windows 与 Linux/X11 下浮窗是不抢焦点的非激活窗口（显示与点击都不会激活，见
+    // `window` 模块），焦点始终留在源窗口；浮窗的自动收起由全局输入监听负责（点击
+    // 浮窗外 / 在源窗口开始键入时关闭，见 `App::poll_dismiss`），这里不主动请求焦点。
+    // 其他平台（macOS）保持原行为：首次显示时请求焦点，获得过焦点后再失焦就关闭。
+    #[cfg(target_os = "macos")]
     if !popup.seen_focus {
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
     }

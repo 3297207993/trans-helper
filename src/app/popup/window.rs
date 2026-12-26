@@ -9,14 +9,26 @@ use super::{BAR_SIZE, CARD_SIZE, OFFSET, POPUP_TITLE};
 /// 浮窗在应用启动时就以隐藏状态常驻（原生窗口与 wgpu 交换链只创建一次），
 /// 划词时只需移动、调整尺寸并发送 `Visible(true)`，不再现场新建窗口。
 fn base_builder() -> egui::ViewportBuilder {
-    egui::ViewportBuilder::default()
+    let builder = egui::ViewportBuilder::default()
         .with_title(POPUP_TITLE)
         .with_decorations(false)
         .with_resizable(false)
         .with_taskbar(false)
         .with_has_shadow(true)
         .with_always_on_top()
-        .with_visible(false)
+        .with_visible(false);
+    // Windows 下以「不激活」方式创建：之后每次 `Visible(true)` 都由 winit 走
+    // `SW_SHOWNOACTIVATE`，浮窗显示时不抢走源窗口的前台与键盘焦点。
+    #[cfg(windows)]
+    let builder = builder.with_active(false);
+    // Linux/X11 下用 override-redirect 弹窗：窗口管理器完全不接管它，winit 显示时
+    // 只做 map + 提到栈顶，不移动 X 输入焦点，点击也不会激活窗口，焦点始终留在源窗口。
+    // 只对 X11 会话生效；Wayland 下会被 winit 忽略。
+    #[cfg(target_os = "linux")]
+    let builder = builder
+        .with_override_redirect(true)
+        .with_window_type(egui::X11WindowType::PopupMenu);
+    builder
 }
 
 /// 指定位置与尺寸的浮窗配置（工具条 / 翻译卡片）。
@@ -30,7 +42,8 @@ pub fn hidden_builder() -> egui::ViewportBuilder {
 }
 
 /// 常驻浮窗预创建后的初始化（应用启动时调用一次）：Windows 下给隐藏的浮窗
-/// 关闭 DWM 过渡动画，之后每次显示/移动都是瞬时的，不会再播系统弹出动画。
+/// 关闭 DWM 过渡动画，之后每次显示/移动都是瞬时的，不会再播系统弹出动画；
+/// 同时让浮窗被点击时也不激活，焦点始终留在源窗口。
 ///
 /// 返回 `false` 表示窗口还没创建好，调用方下一帧重试。
 pub fn prepare_window() -> bool {
@@ -40,12 +53,77 @@ pub fn prepare_window() -> bool {
             return false;
         };
         disable_transitions(hwnd);
+        make_non_activating(hwnd);
         true
     }
     #[cfg(not(windows))]
     {
         true
     }
+}
+
+/// 子类 ID：同一窗口内唯一即可。
+#[cfg(windows)]
+const SUBCLASS_ID: usize = 1;
+
+/// 让浮窗在被点击时也不抢走源窗口的焦点（Windows）。
+///
+/// 子类化窗口过程，对 `WM_MOUSEACTIVATE` 返回 `MA_NOACTIVATE`：鼠标消息仍会
+/// 正常送达浮窗（按钮照常可点），但不会激活浮窗，前台窗口与键盘焦点保持不动。
+#[cfg(windows)]
+fn make_non_activating(hwnd: windows::Win32::Foundation::HWND) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use windows::Win32::UI::Shell::SetWindowSubclass;
+
+    // 浮窗在进程生命周期内常驻，只需子类化一次
+    static INSTALLED: AtomicBool = AtomicBool::new(false);
+    if INSTALLED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let ok = unsafe { SetWindowSubclass(hwnd, Some(popup_subclass_proc), SUBCLASS_ID, 0) };
+    if !ok.as_bool() {
+        INSTALLED.store(false, Ordering::SeqCst);
+        eprintln!("划词浮窗子类化失败：点击浮窗可能抢走焦点");
+    }
+}
+
+/// 浮窗的子类窗口过程：拦截 `WM_MOUSEACTIVATE`，其余消息交还原窗口过程。
+#[cfg(windows)]
+unsafe extern "system" fn popup_subclass_proc(
+    hwnd: windows::Win32::Foundation::HWND,
+    umsg: u32,
+    wparam: windows::Win32::Foundation::WPARAM,
+    lparam: windows::Win32::Foundation::LPARAM,
+    _uidsubclass: usize,
+    _dwrefdata: usize,
+) -> windows::Win32::Foundation::LRESULT {
+    use windows::Win32::Foundation::LRESULT;
+    use windows::Win32::UI::Shell::DefSubclassProc;
+    use windows::Win32::UI::WindowsAndMessaging::{MA_NOACTIVATE, WM_MOUSEACTIVATE};
+
+    if umsg == WM_MOUSEACTIVATE {
+        // 不激活浮窗，但把随后的鼠标消息照常送达
+        return LRESULT(MA_NOACTIVATE as isize);
+    }
+    unsafe { DefSubclassProc(hwnd, umsg, wparam, lparam) }
+}
+
+/// 屏幕坐标（物理像素）是否落在划词浮窗上。
+///
+/// 用于全局鼠标监听判断「点击浮窗外」：点击浮窗内的按钮不应把浮窗收起。
+#[cfg(windows)]
+pub fn is_popup_at(x: f64, y: f64) -> bool {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::UI::WindowsAndMessaging::WindowFromPoint;
+
+    let Some(popup) = find_popup_window() else {
+        return false;
+    };
+    let point = POINT {
+        x: x.round() as i32,
+        y: y.round() as i32,
+    };
+    unsafe { WindowFromPoint(point) == popup }
 }
 
 /// 按标题查找隐藏创建的浮窗（`FindWindowW` 也能找到不可见窗口）。

@@ -22,7 +22,7 @@ use trans_helper::{Engine, Lang};
 
 use self::main_window::{MainAction, MainWindow};
 use self::popup::PopupHandle;
-use self::selection::{DragSelect, SelectionListener};
+use self::selection::{DragSelect, InputNotice, SelectionListener};
 use self::tray::{Tray, TrayAction};
 
 const TITLE: &str = "trans-helper";
@@ -263,7 +263,8 @@ impl App {
     }
 
     /// 在光标旁弹出划词工具条（翻译 / 在主窗口打开 / 复制）。工具条在取词完成后才出现，
-    /// 不会在模拟 Ctrl+C 之前抢走焦点；点击「翻译」后才发起翻译并展开卡片。
+    /// 不会在模拟 Ctrl+C 之前抢走焦点；Windows 与 Linux/X11 下浮窗本身不激活，显示后
+    /// 焦点仍在源窗口，用户可以直接继续键入或删除选中的文字。点击「翻译」后才发起翻译并展开卡片。
     fn open_popup(&mut self, ctx: &egui::Context, sel: DragSelect, text: String) {
         let target = popup::target_for_selection(
             &text,
@@ -280,11 +281,53 @@ impl App {
             card_anchor,
             generation,
         ));
+        // 浮窗打开期间开启输入通知：点击浮窗外、或在源窗口开始键入时收起浮窗
+        if let Some(listener) = &self.selection {
+            listener.set_watching(true);
+        }
         // 常驻浮窗已预热：同一轮 logic 末尾的 `show_popup` 会更新它的位置和尺寸，
         // 随后处理 `Visible(true)` 直接显示，不再新建窗口。
         ctx.send_viewport_cmd_to(popup::viewport_id(), egui::ViewportCommand::Visible(true));
         ctx.request_repaint_of(popup::viewport_id());
         ctx.request_repaint_of(egui::ViewportId::ROOT);
+    }
+
+    /// 收取全局输入通知：点击浮窗外、或在源窗口开始键入（含 Esc）时收起浮窗。
+    ///
+    /// Windows 与 Linux/X11 下浮窗是不激活窗口，不会收到「失焦」，自动收起靠这里的
+    /// 全局监听。必须在 `poll_capture` 之前调用：先把已经发生的输入消费掉，
+    /// 避免刚打开的浮窗被打开之前的旧通知立刻收起。
+    fn poll_dismiss(&mut self, ctx: &egui::Context) {
+        let notices = match &self.selection {
+            Some(listener) => listener.poll_notices(),
+            None => return,
+        };
+        if self.popup.is_none() || notices.is_empty() {
+            return;
+        }
+        let dismiss = notices.iter().any(|notice| match *notice {
+            InputNotice::Key => true,
+            InputNotice::Press { x, y } => !self.is_popup_point(ctx, x, y),
+        });
+        if dismiss {
+            self.close_popup(ctx);
+        }
+    }
+
+    /// 屏幕坐标是否落在划词浮窗上（Windows 按窗口命中测试，其他平台按浮窗矩形近似）。
+    fn is_popup_point(&self, ctx: &egui::Context, x: f64, y: f64) -> bool {
+        #[cfg(windows)]
+        {
+            let _ = ctx;
+            popup::is_popup_at(x, y)
+        }
+        #[cfg(not(windows))]
+        {
+            let point = popup::screen_to_logical(ctx, x, y);
+            self.popup
+                .as_ref()
+                .is_some_and(|popup| popup.hit_rect().contains(point))
+        }
     }
 
     /// 在后台翻译浮窗原文，结果通过通道送回 `App::logic`。
@@ -382,6 +425,10 @@ impl App {
     fn close_popup(&mut self, ctx: &egui::Context) {
         if self.popup.take().is_some() {
             self.popup_pending = None;
+            // 浮窗已收起，不再需要输入通知
+            if let Some(listener) = &self.selection {
+                listener.set_watching(false);
+            }
             // 只隐藏不销毁：常驻窗口留给下一次划词直接复用
             ctx.send_viewport_cmd_to(popup::viewport_id(), egui::ViewportCommand::Visible(false));
         }
@@ -450,6 +497,7 @@ impl eframe::App for App {
         self.main.poll_translation();
         self.poll_tray(ctx);
         self.poll_selection(ctx);
+        self.poll_dismiss(ctx);
         self.poll_capture(ctx);
         self.poll_popup(ctx);
         self.poll_popup_translation(ctx);
