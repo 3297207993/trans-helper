@@ -320,7 +320,7 @@ pub(super) fn drag_grip(
     };
     let (xs, ys): (&[f32], &[f32]) = match dots {
         GripDots::Vertical => (&[-2.6, 2.6], &[-4.2, 0.0, 4.2]),
-        GripDots::Horizontal => (&[-5.2, 0.0, 5.2], &[-2.1, 2.1]),
+        GripDots::Horizontal => (&[-6.4, 0.0, 6.4], &[-2.1, 2.1]),
     };
     let center = rect.center();
     for &y in ys {
@@ -762,12 +762,12 @@ mod tests {
             };
             ctx.run_ui(input, |ui| draw(ui, &view, &cursor))
         };
-        // 在顶部中央的拖动柄上按下，拖动（-20, +15）
-        let press = pos2(200.0, 23.0);
+        // 在顶部中央加宽的拖动柄靠右处按下，拖动（-20, +15）
+        let press = pos2(236.0, 23.0);
         let pp = ctx.pixels_per_point() as f64;
         frame(0.0, vec![egui::Event::PointerMoved(press)]);
         cursor.set(
-            (card_anchor.x as f64 + 200.0) * pp,
+            (card_anchor.x as f64 + 236.0) * pp,
             (card_anchor.y as f64 + 23.0) * pp,
         );
         frame(
@@ -780,10 +780,10 @@ mod tests {
             }],
         );
         cursor.set(
-            (card_anchor.x as f64 + 200.0 - 20.0) * pp,
+            (card_anchor.x as f64 + 236.0 - 20.0) * pp,
             (card_anchor.y as f64 + 23.0 + 15.0) * pp,
         );
-        frame(0.15, vec![egui::Event::PointerMoved(pos2(180.0, 38.0))]);
+        frame(0.15, vec![egui::Event::PointerMoved(pos2(216.0, 38.0))]);
 
         let moved = pos2(card_anchor.x - 20.0, card_anchor.y + 15.0);
         let view = handle.lock();

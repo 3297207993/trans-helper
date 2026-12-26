@@ -26,8 +26,8 @@ const SOURCE_MAX_LINES: f32 = 6.0;
 const SOURCE_SCROLL_RESERVE: f32 = 10.0;
 /// 译文区固定高度（逻辑点）；译文超出后只在译文区内滚动，不改变卡片高度。
 const TRANS_H: f32 = 102.0;
-/// 标题栏顶部中央拖动柄的交互区域尺寸（逻辑点）。
-const HEADER_GRIP_W: f32 = 44.0;
+/// 标题栏顶部中央拖动柄的交互区域宽度（逻辑点）；高度与标题栏一致。
+const HEADER_GRIP_W: f32 = 80.0;
 
 /// 给定原文时的翻译卡片尺寸（逻辑点）。
 ///
