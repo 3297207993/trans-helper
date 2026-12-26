@@ -1,5 +1,10 @@
 //! trans-helper 桌面端：一个基于 egui 的翻译界面。
+//!
+//! 应用分为两层：`main_window` 负责主窗口（翻译工作区）的状态与绘制；
+//! 这里的 [`App`] 是应用外壳，负责托盘、窗口显隐与划词浮窗的调度，
+//! 并把后台结果转交给主窗口或浮窗。
 mod capture;
+mod main_window;
 mod popup;
 mod selection;
 mod theme;
@@ -11,22 +16,16 @@ mod tray;
 mod widgets;
 
 use std::sync::{Arc, mpsc};
-use std::time::{Duration, Instant};
 
-use eframe::egui::{self, Align, FontId, Layout, Rect, pos2, vec2};
-use trans_helper::{Engine, Lang, Translator};
+use eframe::egui;
+use trans_helper::{Engine, Lang};
 
+use self::main_window::{MainAction, MainWindow};
 use self::popup::PopupHandle;
 use self::selection::{DragSelect, SelectionListener};
-use self::theme::Palette;
 use self::tray::{Tray, TrayAction};
-use self::widgets::{CardAction, ChipIcon, ChipVariant, Placeholder, Tone};
 
 const TITLE: &str = "trans-helper";
-const INPUT_ID: &str = "trans_helper_input";
-const OUTPUT_ID: &str = "trans_helper_output";
-/// 复制成功后「已复制」提示的保留时长。
-const COPIED_FEEDBACK: Duration = Duration::from_millis(1700);
 
 /// 启动桌面应用。
 pub fn run() -> eframe::Result {
@@ -41,33 +40,19 @@ pub fn run() -> eframe::Result {
     eframe::run_native(TITLE, options, Box::new(|cc| Ok(Box::new(App::new(cc)))))
 }
 
-/// 界面当前所处的状态。
-enum Status {
-    Idle,
-    Translating,
-    Failed(String),
-}
-
 /// 后台取词结果：(代数, 松开位置, 取到的原文)。
 type CaptureResult = (u64, DragSelect, Result<String, String>);
 /// 后台翻译浮窗原文的结果：(代数, 译文)。
 type PopupResult = (u64, Result<String, String>);
 
+/// 应用外壳：主窗口之外，负责托盘、窗口显隐与划词浮窗的调度。
 struct App {
-    engine: Engine,
-    translator: Arc<dyn Translator>,
+    /// 主窗口（翻译工作区），状态与绘制都在内部。
+    main: MainWindow,
+    /// 异步运行时：由 `App` 持有，主窗口与浮窗的后台任务都跑在上面。
     runtime: tokio::runtime::Runtime,
-    input: String,
-    output: String,
-    source: Option<Lang>,
-    target: Lang,
-    status: Status,
-    /// 正在等待的后台翻译结果。
-    pending: Option<mpsc::Receiver<Result<String, String>>>,
-    /// 是否使用深色主题。
+    /// 是否使用深色主题（主窗口与划词浮窗共用）。
     dark: bool,
-    /// 「已复制」提示的截止时间。
-    copied_until: Option<Instant>,
     /// 系统托盘；系统不支持或创建失败时为 None，此时关闭窗口直接退出。
     tray: Option<Tray>,
     /// 主窗口当前是否可见（隐藏到托盘后为 false）。
@@ -101,7 +86,8 @@ impl App {
         theme::install_style(&cc.egui_ctx);
         theme::apply_theme(&cc.egui_ctx, dark);
 
-        let engine = Engine::Google;
+        let runtime = tokio::runtime::Runtime::new().expect("创建 tokio 运行时失败");
+        let main = MainWindow::new(Engine::Google, runtime.handle().clone());
         // 托盘创建在主线程（事件循环所在线程）上；失败时降级为普通窗口
         let tray = match Tray::new(&cc.egui_ctx) {
             Ok(tray) => Some(tray),
@@ -118,17 +104,9 @@ impl App {
             }
         };
         Self {
-            engine,
-            translator: engine.create(),
-            runtime: tokio::runtime::Runtime::new().expect("创建 tokio 运行时失败"),
-            input: String::new(),
-            output: String::new(),
-            source: None,
-            target: Lang::ZhHans,
-            status: Status::Idle,
-            pending: None,
+            main,
+            runtime,
             dark,
-            copied_until: None,
             tray,
             window_visible: true,
             quitting: false,
@@ -142,116 +120,15 @@ impl App {
         }
     }
 
-    fn palette(&self) -> Palette {
-        Palette::for_mode(self.dark)
-    }
-
-    fn is_translating(&self) -> bool {
-        matches!(self.status, Status::Translating)
-    }
-
-    /// 切换翻译引擎，并收拢新引擎不支持的语言选择。
-    fn set_engine(&mut self, engine: Engine) {
-        if engine == self.engine {
-            return;
+    /// 翻转深色/浅色主题，并同步到已打开的划词浮窗。
+    fn toggle_theme(&mut self, ctx: &egui::Context) {
+        self.dark = !self.dark;
+        theme::apply_theme(ctx, self.dark);
+        if let Some(popup) = &self.popup {
+            popup.lock().dark = self.dark;
+            ctx.request_repaint_of(popup::viewport_id());
         }
-        self.engine = engine;
-        self.translator = engine.create();
-        let supported = self.translator.supported_languages();
-        if !supported.contains(&self.target) {
-            self.target = if supported.contains(&Lang::ZhHans) {
-                Lang::ZhHans
-            } else {
-                supported[0]
-            };
-        }
-        if let Some(source) = self.source
-            && !supported.contains(&source)
-        {
-            self.source = None;
-        }
-        self.invalidate_result();
-    }
-
-    /// 在后台发起一次翻译，结果通过通道送回界面线程。
-    fn request_translate(&mut self, ctx: &egui::Context) {
-        if self.is_translating() || self.input.trim().is_empty() {
-            return;
-        }
-        let text = self.input.clone();
-        let (source, target) = (self.source, self.target);
-        let translator = Arc::clone(&self.translator);
-        let (tx, rx) = mpsc::channel();
-        let ctx = ctx.clone();
-
-        self.runtime.spawn(async move {
-            let result = translator
-                .translate(&text, source, target)
-                .await
-                .map_err(|e| e.to_string());
-            let _ = tx.send(result);
-            // 唤醒主视口的界面线程去读取结果（多视口下 request_repaint 只作用于最后一个视口）
-            ctx.request_repaint_of(egui::ViewportId::ROOT);
-        });
-
-        self.pending = Some(rx);
-        self.status = Status::Translating;
-        self.copied_until = None;
-    }
-
-    /// 收取后台翻译结果（非阻塞）。
-    fn poll_translation(&mut self) {
-        let Some(rx) = &self.pending else { return };
-        match rx.try_recv() {
-            Ok(Ok(translated)) => {
-                self.pending = None;
-                self.output = translated;
-                self.status = Status::Idle;
-                self.copied_until = None;
-            }
-            Ok(Err(err)) => {
-                self.pending = None;
-                self.status = Status::Failed(err);
-            }
-            Err(mpsc::TryRecvError::Empty) => {}
-            Err(mpsc::TryRecvError::Disconnected) => {
-                self.pending = None;
-                self.status = Status::Failed("翻译任务意外中断".to_owned());
-            }
-        }
-    }
-
-    /// 语言组合变化后，旧的译文与错误提示不再对应当前设置，清掉它们。
-    fn invalidate_result(&mut self) {
-        if !self.output.is_empty() {
-            self.output.clear();
-        }
-        self.copied_until = None;
-        if matches!(self.status, Status::Failed(_)) {
-            self.status = Status::Idle;
-        }
-    }
-
-    /// 交换源/目标语言，并把当前译文挪到输入框。
-    fn swap_languages(&mut self) {
-        let old_source = self.source;
-        self.source = Some(self.target);
-        self.target = match old_source {
-            Some(lang) if lang != self.target => lang,
-            _ => {
-                if self.target == Lang::ZhHans {
-                    Lang::En
-                } else {
-                    Lang::ZhHans
-                }
-            }
-        };
-        if !self.output.is_empty() {
-            self.input = std::mem::take(&mut self.output);
-        }
-        self.output.clear();
-        self.status = Status::Idle;
-        self.copied_until = None;
+        ctx.request_repaint();
     }
 
     // -----------------------------------------------------------------------
@@ -388,8 +265,11 @@ impl App {
     /// 在光标旁弹出划词工具条（翻译 / 在主窗口打开 / 复制）。工具条在取词完成后才出现，
     /// 不会在模拟 Ctrl+C 之前抢走焦点；点击「翻译」后才发起翻译并展开卡片。
     fn open_popup(&mut self, ctx: &egui::Context, sel: DragSelect, text: String) {
-        let target =
-            popup::target_for_selection(&text, self.target, self.translator.supported_languages());
+        let target = popup::target_for_selection(
+            &text,
+            self.main.target(),
+            self.main.translator().supported_languages(),
+        );
         let (bar_anchor, card_anchor) = popup::anchors_near_cursor(ctx, sel.x, sel.y);
         let generation = self.selection_gen;
         self.popup = Some(PopupHandle::new(
@@ -412,7 +292,7 @@ impl App {
         let Some(generation) = self.popup.as_ref().map(|popup| popup.generation) else {
             return;
         };
-        let translator = Arc::clone(&self.translator);
+        let translator = Arc::clone(self.main.translator());
         let (tx, rx) = mpsc::channel();
         let ctx = ctx.clone();
         self.runtime.spawn(async move {
@@ -514,15 +394,8 @@ impl App {
 
     /// 把浮窗里的原文放进主窗口继续翻译，并置前主窗口。
     fn open_in_main(&mut self, ctx: &egui::Context, text: String, target: Lang) {
-        self.input = text;
-        self.source = None;
-        self.target = target;
-        self.output.clear();
-        self.pending = None;
-        self.status = Status::Idle;
-        self.copied_until = None;
         self.show_window(ctx);
-        self.request_translate(ctx);
+        self.main.open_and_translate(ctx, text, target);
         ctx.request_repaint();
     }
 
@@ -574,297 +447,12 @@ impl App {
             self.hide_window(ctx);
         }
     }
-
-    // -----------------------------------------------------------------------
-    // 语言桥
-    // -----------------------------------------------------------------------
-
-    fn bridge(&mut self, ui: &mut egui::Ui, rect: Rect, p: &Palette, ctx: &egui::Context) {
-        widgets::paint_bridge(ui.painter(), rect, p);
-
-        let inner = rect.shrink2(vec2(12.0, 12.0));
-        let cy = inner.center().y;
-        let gap = 8.0;
-        let swap_size = 42.0;
-        let button_w = 122.0;
-        let button_h = 52.0;
-        let selector_h = 56.0;
-
-        let selectors_w = ((inner.width() - button_w - swap_size - gap * 2.0 - 12.0) / 2.0)
-            .floor()
-            .clamp(130.0, 300.0);
-
-        let source_rect = Rect::from_min_size(
-            pos2(inner.left(), cy - selector_h * 0.5),
-            vec2(selectors_w, selector_h),
-        );
-        let swap_rect = Rect::from_center_size(
-            pos2(source_rect.right() + gap + swap_size * 0.5, cy),
-            vec2(swap_size, swap_size),
-        );
-        let target_rect = Rect::from_min_size(
-            pos2(swap_rect.right() + gap, cy - selector_h * 0.5),
-            vec2(selectors_w, selector_h),
-        );
-        let button_rect = Rect::from_min_size(
-            pos2(inner.right() - button_w, cy - button_h * 0.5),
-            vec2(button_w, button_h),
-        );
-
-        // 翻译进行中时锁定语言选择，避免结果与界面显示的语言不一致
-        let busy = self.is_translating();
-
-        // 源语言
-        let supported = self.translator.supported_languages();
-        let mut source_options: Vec<(Option<Lang>, &'static str, &'static str)> =
-            Vec::with_capacity(supported.len() + 1);
-        source_options.push((None, "自动检测", "auto"));
-        source_options.extend(
-            supported
-                .iter()
-                .map(|&lang| (Some(lang), lang_label(lang), lang.code())),
-        );
-        let source_name = self.source.map_or("自动检测", lang_label);
-        let source_code = self.source.map_or("auto", Lang::code);
-        if let Some(new_source) = widgets::language_picker(
-            ui,
-            "source_lang",
-            source_rect,
-            !busy,
-            "源语言",
-            source_name,
-            source_code,
-            &source_options,
-            self.source,
-            p,
-        ) && new_source != self.source
-        {
-            self.source = new_source;
-            self.invalidate_result();
-        }
-
-        // 交换
-        if widgets::swap_button(ui, swap_rect, !busy, p).clicked() {
-            self.swap_languages();
-            ctx.memory_mut(|m| m.request_focus(egui::Id::new(INPUT_ID)));
-            ctx.request_repaint();
-        }
-
-        // 目标语言
-        let target_options: Vec<(Lang, &'static str, &'static str)> = supported
-            .iter()
-            .map(|&lang| (lang, lang_label(lang), lang.code()))
-            .collect();
-        if let Some(new_target) = widgets::language_picker(
-            ui,
-            "target_lang",
-            target_rect,
-            !busy,
-            "目标语言",
-            lang_label(self.target),
-            self.target.code(),
-            &target_options,
-            self.target,
-            p,
-        ) && new_target != self.target
-        {
-            self.target = new_target;
-            self.invalidate_result();
-        }
-
-        // 翻译
-        let can_translate = !busy && !self.input.trim().is_empty();
-        if widgets::primary_button(ui, button_rect, can_translate, busy, p).clicked() {
-            self.request_translate(ctx);
-        }
-    }
-
-    // -----------------------------------------------------------------------
-    // 原文 / 译文卡片
-    // -----------------------------------------------------------------------
-
-    fn source_card(&mut self, ui: &mut egui::Ui, rect: Rect, p: &Palette, ctx: &egui::Context) {
-        let busy = self.is_translating();
-        let focused = ctx.memory(|m| m.has_focus(egui::Id::new(INPUT_ID)));
-        let count = format!("{} 字符", self.input.chars().count());
-        let detail = self.source.map_or("自动检测", lang_label);
-        let action = if self.input.is_empty() {
-            None
-        } else {
-            Some((
-                "clear_input",
-                CardAction {
-                    label: "清空",
-                    icon: ChipIcon::Clear,
-                    variant: ChipVariant::Subtle,
-                    enabled: !busy,
-                },
-            ))
-        };
-
-        let mut changed = false;
-        let mut clear_clicked = false;
-
-        widgets::card_in_rect(ui, "source_card", rect, p, focused, |ui| {
-            if let Some(resp) = widgets::card_header_row(ui, "原文", detail, &count, action, p) {
-                clear_clicked = resp.clicked();
-            }
-
-            let body = ui.available_rect_before_wrap();
-            let mut body_ui = ui.new_child(
-                egui::UiBuilder::new()
-                    .id_salt("source_body")
-                    .max_rect(body)
-                    .layout(Layout::top_down(Align::Min)),
-            );
-
-            let mut layouter = body_layouter(p);
-            let hint = egui::RichText::new("在这里输入或粘贴要翻译的文字…")
-                .size(17.0)
-                .line_height(Some(28.0))
-                .color(p.muted);
-
-            let scroll = egui::ScrollArea::vertical()
-                .id_salt("source_scroll")
-                .max_height(body.height())
-                .auto_shrink([false, false])
-                .show(&mut body_ui, |ui| {
-                    let edit = egui::TextEdit::multiline(&mut self.input)
-                        .id(egui::Id::new(INPUT_ID))
-                        .frame(egui::Frame::new())
-                        .margin(egui::Margin::ZERO)
-                        .desired_width(f32::INFINITY)
-                        .min_size(vec2(body.width(), body.height()))
-                        .hint_text(hint)
-                        .font(FontId::proportional(17.0))
-                        .text_color(p.ink)
-                        .layouter(&mut layouter);
-                    ui.add(edit)
-                });
-            changed = scroll.inner.changed();
-        });
-
-        if clear_clicked {
-            self.input.clear();
-            self.output.clear();
-            self.status = Status::Idle;
-            self.copied_until = None;
-            ctx.memory_mut(|m| m.request_focus(egui::Id::new(INPUT_ID)));
-            ctx.request_repaint();
-        } else if changed && matches!(self.status, Status::Failed(_)) {
-            // 用户开始修改原文后收起上一次的错误提示
-            self.status = Status::Idle;
-            ctx.request_repaint();
-        }
-    }
-
-    fn target_card(&mut self, ui: &mut egui::Ui, rect: Rect, p: &Palette, ctx: &egui::Context) {
-        let busy = self.is_translating();
-        let focused = ctx.memory(|m| m.has_focus(egui::Id::new(OUTPUT_ID)));
-        let copied = self
-            .copied_until
-            .is_some_and(|until| Instant::now() < until);
-        let count = format!("{} 字符", self.output.chars().count());
-        let detail = lang_label(self.target);
-        let action = if self.output.is_empty() {
-            None
-        } else if copied {
-            Some((
-                "copy_output",
-                CardAction {
-                    label: "已复制",
-                    icon: ChipIcon::Check,
-                    variant: ChipVariant::Done,
-                    enabled: true,
-                },
-            ))
-        } else {
-            Some((
-                "copy_output",
-                CardAction {
-                    label: "复制",
-                    icon: ChipIcon::Copy,
-                    variant: ChipVariant::Accent,
-                    enabled: true,
-                },
-            ))
-        };
-
-        let mut copy_clicked = false;
-
-        widgets::card_in_rect(ui, "target_card", rect, p, focused, |ui| {
-            if let Some(resp) = widgets::card_header_row(ui, "译文", detail, &count, action, p) {
-                copy_clicked = resp.clicked();
-            }
-
-            let body = ui.available_rect_before_wrap();
-            if self.output.is_empty() {
-                let kind = if busy {
-                    Placeholder::Busy
-                } else if matches!(self.status, Status::Failed(_)) {
-                    Placeholder::Failed
-                } else {
-                    Placeholder::Idle
-                };
-                let time = ui.input(|i| i.time);
-                widgets::paint_placeholder(ui.painter(), body, kind, p, time);
-                if busy {
-                    ui.ctx().request_repaint_after(Duration::from_millis(16));
-                }
-                return;
-            }
-
-            let mut body_ui = ui.new_child(
-                egui::UiBuilder::new()
-                    .id_salt("target_body")
-                    .max_rect(body)
-                    .layout(Layout::top_down(Align::Min)),
-            );
-            let mut layouter = body_layouter(p);
-
-            // 以只读方式传入译文：可选中、可复制，但不能编辑
-            let mut output_text = self.output.as_str();
-            egui::ScrollArea::vertical()
-                .id_salt("output_scroll")
-                .max_height(body.height())
-                .auto_shrink([false, false])
-                .show(&mut body_ui, |ui| {
-                    let edit = egui::TextEdit::multiline(&mut output_text)
-                        .id(egui::Id::new(OUTPUT_ID))
-                        .frame(egui::Frame::new())
-                        .margin(egui::Margin::ZERO)
-                        .desired_width(f32::INFINITY)
-                        .min_size(vec2(body.width(), body.height()))
-                        .font(FontId::proportional(17.0))
-                        .text_color(p.ink)
-                        .layouter(&mut layouter);
-                    ui.add(edit)
-                });
-        });
-
-        if copy_clicked {
-            ctx.copy_text(self.output.clone());
-            self.copied_until = Some(Instant::now() + COPIED_FEEDBACK);
-            ctx.request_repaint_after(COPIED_FEEDBACK);
-            ctx.request_repaint();
-        }
-    }
-
-    fn footer(&self, ui: &mut egui::Ui, rect: Rect, p: &Palette) {
-        let (tone, text) = match &self.status {
-            Status::Translating => (Tone::Active, "正在翻译，请稍候…".to_owned()),
-            Status::Failed(err) => (Tone::Danger, format!("翻译失败：{err}")),
-            Status::Idle if !self.output.is_empty() => (Tone::Success, "译文已生成".to_owned()),
-            Status::Idle => (Tone::Neutral, "就绪，输入文字即可开始翻译".to_owned()),
-        };
-        widgets::footer(ui, rect, p, tone, &text, self.is_translating());
-    }
 }
 
 impl eframe::App for App {
     /// 每帧必跑的逻辑：窗口隐藏到托盘时 `ui` 不会被调用，但 `logic` 仍会执行。
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.poll_translation();
+        self.main.poll_translation();
         self.poll_tray(ctx);
         self.poll_selection(ctx);
         self.poll_capture(ctx);
@@ -876,124 +464,20 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        let ctx = ui.ctx().clone();
-        let p = self.palette();
-
-        // 整窗底色
-        let full = ui.max_rect();
-        ui.painter().rect_filled(full, 0.0, p.canvas);
-
-        // Ctrl + Enter 触发翻译（先于输入框处理，避免同时插入换行）
-        let shortcut = ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter));
-        if shortcut {
-            self.request_translate(&ctx);
+        if self.main.ui(ui, self.dark) == MainAction::ToggleTheme {
+            let ctx = ui.ctx().clone();
+            self.toggle_theme(&ctx);
         }
-
-        // 居中内容区
-        let narrow = full.width() < 760.0;
-        let pad_x = if narrow { 20.0 } else { 28.0 };
-        let pad_top = if full.height() < 600.0 { 16.0 } else { 22.0 };
-        let content_w = (full.width() - pad_x * 2.0).clamp(100.0, 1040.0);
-        let left = full.center().x - content_w * 0.5;
-        let top = full.top() + pad_top;
-        let content_h = (full.height() - pad_top - 16.0).max(220.0);
-
-        // 顶部品牌栏
-        let header_rect = Rect::from_min_size(pos2(left, top), vec2(content_w, 44.0));
-        let engine_options: [(&str, &str, &str); 4] =
-            Engine::ALL.map(|engine| (engine.label(), engine.tag(), engine.description()));
-        let header_action = widgets::header(
-            ui,
-            header_rect,
-            &p,
-            !self.is_translating(),
-            &engine_options,
-            self.engine.index(),
-        );
-        if header_action.toggle_theme {
-            self.dark = !self.dark;
-            theme::apply_theme(&ctx, self.dark);
-            if let Some(popup) = &self.popup {
-                popup.lock().dark = self.dark;
-                ctx.request_repaint_of(popup::viewport_id());
-            }
-            ctx.request_repaint();
-            return;
-        }
-        if let Some(index) = header_action.selected_engine
-            && let Some(&engine) = Engine::ALL.get(index)
-        {
-            self.set_engine(engine);
-            ctx.request_repaint();
-        }
-
-        // 语言桥
-        let gap = 14.0;
-        let bridge_rect = Rect::from_min_size(
-            pos2(left, header_rect.bottom() + gap),
-            vec2(content_w, widgets::BRIDGE_HEIGHT),
-        );
-        self.bridge(ui, bridge_rect, &p, &ctx);
-
-        // 原文 / 译文卡片与底部状态栏
-        let footer_h = 26.0;
-        let panes_top = bridge_rect.bottom() + gap;
-        let footer_rect = Rect::from_min_size(
-            pos2(left, top + content_h - footer_h),
-            vec2(content_w, footer_h),
-        );
-        let panes_h = (footer_rect.top() - 12.0 - panes_top).max(120.0);
-
-        if narrow {
-            let card_gap = 12.0;
-            let card_h = ((panes_h - card_gap) * 0.5).floor();
-            let top_rect = Rect::from_min_size(pos2(left, panes_top), vec2(content_w, card_h));
-            let bottom_rect = Rect::from_min_size(
-                pos2(left, panes_top + card_h + card_gap),
-                vec2(content_w, panes_h - card_h - card_gap),
-            );
-            self.source_card(ui, top_rect, &p, &ctx);
-            self.target_card(ui, bottom_rect, &p, &ctx);
-        } else {
-            let card_gap = 14.0;
-            let card_w = ((content_w - card_gap) * 0.5).floor();
-            let left_rect = Rect::from_min_size(pos2(left, panes_top), vec2(card_w, panes_h));
-            let right_rect = Rect::from_min_size(
-                pos2(left + card_w + card_gap, panes_top),
-                vec2(content_w - card_w - card_gap, panes_h),
-            );
-            self.source_card(ui, left_rect, &p, &ctx);
-            self.target_card(ui, right_rect, &p, &ctx);
-        }
-
-        self.footer(ui, footer_rect, &p);
     }
 
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        self.palette().canvas.to_normalized_gamma_f32()
+        theme::Palette::for_mode(self.dark)
+            .canvas
+            .to_normalized_gamma_f32()
     }
 }
 
-/// 正文编辑框的排版闭包：17px 正文、28px 行高。
-fn body_layouter(
-    p: &Palette,
-) -> impl FnMut(&egui::Ui, &dyn egui::TextBuffer, f32) -> Arc<egui::Galley> + 'static {
-    let ink = p.ink;
-    move |ui, buf, wrap_width| {
-        let mut job = egui::text::LayoutJob::simple(
-            buf.as_str().to_owned(),
-            FontId::proportional(17.0),
-            ink,
-            wrap_width,
-        );
-        for section in &mut job.sections {
-            section.format.line_height = Some(28.0);
-        }
-        ui.fonts_mut(|f| f.layout_job(job))
-    }
-}
-
-/// 语言的界面显示名。
+/// 语言的界面显示名（主窗口与划词浮窗共用）。
 fn lang_label(lang: Lang) -> &'static str {
     match lang {
         Lang::ZhHans => "简体中文",
